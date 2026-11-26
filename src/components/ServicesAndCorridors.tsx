@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { CountryInfo } from '../types/logistics.ts';
 import { apiRequest } from '../lib/api.ts';
+import { BrandLogo } from './BrandLogo.tsx';
 
 interface ServicesAndCorridorsProps {
   countries: CountryInfo[];
@@ -46,7 +47,7 @@ const ALL_SERVICES = [
   {
     num: '06',
     title: 'E-commerce Fulfillment',
-    detail: 'Automated EU/US order fulfillment, pick-and-pack warehousing, IOSS VAT compliance, and LOADBAZE barcode label dispatch.',
+    detail: 'Automated EU/US order fulfillment, pick-and-pack warehousing, IOSS VAT compliance, and NINECARGO barcode label dispatch.',
   },
   {
     num: '07',
@@ -95,7 +96,7 @@ const WHY_CHOOSE_US = [
 const TESTIMONIALS = [
   {
     quote:
-      'Moving precision optical assemblies from Frankfurt to New York used to stall for days at customs. With LOADBAZE pre-filing our HS codes and commercial invoices automatically, average clearance dropped from 62 hours to under 14 hours.',
+      'Moving precision optical assemblies from Frankfurt to New York used to stall for days at customs. With NINECARGO pre-filing our HS codes and commercial invoices automatically, average clearance dropped from 62 hours to under 14 hours.',
     name: 'Henrik Lindqvist',
     role: 'VP Supply Chain, Kestrel Precision Optics GmbH (Frankfurt)',
     metric: '14h average JFK clearance across 180+ transatlantic shipments',
@@ -126,8 +127,8 @@ const FAQS = [
     a: 'Every international booking generates downloadable PDFs for Commercial Invoices, Pro Forma Invoices, Packing Lists, CN23 Customs Declarations, Air Waybills (AWB) or Ocean Bills of Lading (BOL), Dispatch Labels, and Proof of Delivery certificates once delivered.',
   },
   {
-    q: 'How does LOADBAZE calculate shipping rates and manage international transit?',
-    a: 'The calculator runs LOADBAZE’s proprietary Europe ↔ North America courier tariff engine across our own collection couriers, sorting hubs, customs centers, and local delivery depots, supported by scheduled commercial air and ocean linehaul partnerships.',
+    q: 'How does NINECARGO calculate shipping rates and manage international transit?',
+    a: 'The calculator runs NINECARGO’s proprietary Europe ↔ North America courier tariff engine across our own collection couriers, sorting hubs, customs centers, and local delivery depots, supported by scheduled commercial air and ocean linehaul partnerships.',
   },
   {
     q: 'What commercial features are available for e-commerce brands and exporters?',
@@ -321,7 +322,7 @@ export function ServicesAndCorridors({
                 Operational Standards
               </p>
               <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight text-[#0B1F3A]">
-                Why Global Shippers Standardize on LOADBAZE
+                Why Global Shippers Standardize on NINECARGO
               </h2>
               <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
                 Built to pair legacy carrier reliability with transparent pricing, instant customs documentation, and unified role-based operations.
@@ -374,7 +375,7 @@ export function ServicesAndCorridors({
                 Supported Shipping Destinations & Primary Hubs
               </h2>
               <p className="text-sm text-slate-600">
-                Primary transatlantic lanes connecting Europe ↔ United States & Canada through LOADBAZE collection hubs, sorting centers, customs desks, and local delivery depots.
+                Primary transatlantic lanes connecting Europe ↔ United States & Canada through NINECARGO collection hubs, sorting centers, customs desks, and local delivery depots.
               </p>
             </div>
 
@@ -513,13 +514,13 @@ export function ServicesAndCorridors({
           <div className="lg:col-span-6 space-y-8">
             <div className="space-y-3">
               <p className="text-xs font-semibold uppercase tracking-wider text-[#1D4ED8]">
-                About LOADBAZE & FAQ
+                About NINECARGO & FAQ
               </p>
               <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight text-[#0B1F3A]">
                 Delivering Beyond Borders.
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Operating across major European gateways (Frankfurt, Rotterdam, London, Paris) and North American hubs (New York, Toronto), LOADBAZE pairs physical courier collection and sorting with digital customs compliance.
+                Operating across major European gateways (Frankfurt, Rotterdam, London, Paris) and North American hubs (New York, Toronto), NINECARGO pairs physical courier collection and sorting with digital customs compliance.
               </p>
             </div>
 
@@ -670,8 +671,11 @@ export function ServicesAndCorridors({
         <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
           <div className="grid grid-cols-1 md:grid-cols-4 gap-8">
             <div className="space-y-3">
-              <div className="text-lg font-display font-extrabold tracking-tight text-white">LOADBAZE</div>
-              <p className="text-xs font-semibold text-[#EA580C]">Delivering Beyond Borders. · https://loadbaze.com</p>
+              <div className="flex items-center gap-2.5">
+                <BrandLogo size={26} variant="dark" />
+                <span className="text-lg font-display font-extrabold tracking-tight text-white">NINECARGO</span>
+              </div>
+              <p className="text-xs font-semibold text-[#EA580C]">Delivering Beyond Borders. · https://ninecargo.com</p>
               <p className="text-xs leading-relaxed text-slate-400">
                 International parcel delivery, Europe-to-America express courier lanes, customs brokerage, and global logistics infrastructure.
               </p>
@@ -709,13 +713,13 @@ export function ServicesAndCorridors({
                   Terms & Conditions of Carriage
                 </button>
               </div>
-              <div>https://loadbaze.com · Rotterdam · Frankfurt · New York · Toronto</div>
+              <div>https://ninecargo.com · Rotterdam · Frankfurt · New York · Toronto</div>
             </div>
           </div>
 
           <div className="pt-6 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
-            <span>© {new Date().getFullYear()} LOADBAZE International Courier B.V. (loadbaze.com). All rights reserved.</span>
-            <span>Independent Europe ↔ North America courier operations powered by LOADBAZE Tracking Engine.</span>
+            <span>© {new Date().getFullYear()} NINECARGO International Courier B.V. (ninecargo.com). All rights reserved.</span>
+            <span>Independent Europe ↔ North America courier operations powered by NINECARGO Tracking Engine.</span>
           </div>
         </div>
       </footer>

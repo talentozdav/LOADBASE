@@ -1,5 +1,5 @@
 {
-  "name": "LOADBAZE",
+  "name": "NINECARGO",
   "description": "Independent international courier network operating across Europe, the United States, and Canada with proprietary 15-stage tracking, customs clearance, and dedicated driver delivery operations.",
   "requestFramePermissions": ["camera", "geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

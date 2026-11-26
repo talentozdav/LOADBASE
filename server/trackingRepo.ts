@@ -156,7 +156,7 @@ function mapSupabaseShipmentRow(
     updatedAt: String(row.updated_at),
     invoiceId: row.invoice_id ? String(row.invoice_id) : String(row.id),
     deliveryPreferences: (row.delivery_preferences as ShipmentRecord['deliveryPreferences']) || undefined,
-    carrierIntegrationMode: 'LOADBAZE Courier Network',
+    carrierIntegrationMode: 'NINECARGO Courier Network',
     isDemoShipment: Boolean(row.is_demo_shipment),
     dataSource: 'supabase_postgresql',
     driverGps: (row.driver_gps as DriverGpsSnapshot) || undefined,
@@ -435,7 +435,7 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
     exception: Boolean(effectiveException),
   });
 
-  if (params.status === 'Collected by Loadbaze') {
+  if (params.status === 'Collected by NineCargo') {
     const linkedPickup = s.pickups.find((p) => p.shipmentId === shipment.id);
     if (linkedPickup) {
       linkedPickup.status = 'collected';
@@ -704,7 +704,7 @@ export async function syncCreatedShipmentToSupabase(shipment: ShipmentRecord): P
       current_location: shipment.currentLocation,
       estimated_delivery: shipment.estimatedDelivery,
       delivery_preferences: shipment.deliveryPreferences || null,
-      carrier_integration_mode: 'LOADBAZE Courier Network',
+      carrier_integration_mode: 'NINECARGO Courier Network',
       is_demo_shipment: Boolean(shipment.isDemoShipment),
     });
     if (error) return 'local_demo_store';

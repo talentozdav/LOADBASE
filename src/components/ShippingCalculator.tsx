@@ -120,7 +120,7 @@ export function ShippingCalculator({
             </p>
           </div>
           <div className="text-xs text-slate-500">
-            Rate Mode: LOADBAZE Proprietary Tariff Engine (Europe ↔ North America)
+            Rate Mode: NINECARGO Proprietary Tariff Engine (Europe ↔ North America)
           </div>
         </div>
 

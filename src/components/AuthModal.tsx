@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Lock, Shield, X } from 'lucide-react';
 import type { CountryInfo, PublicUserProfile } from '../types/logistics.ts';
 import { apiRequest, setAuthToken } from '../lib/api.ts';
+import { BrandLogo } from './BrandLogo.tsx';
 
 interface AuthModalProps {
   open: boolean;
@@ -145,11 +146,14 @@ export function AuthModal({
         className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden"
       >
         <div className="px-6 py-4 bg-[#0B1F3A] text-white flex items-center justify-between">
-          <div>
-            <h2 id="auth-modal-title" className="text-base font-display font-bold">
-              LOADBAZE Account Access
-            </h2>
-            <p className="text-xs text-slate-300">Delivering Beyond Borders. · loadbaze.com</p>
+          <div className="flex items-center gap-3">
+            <BrandLogo size={28} variant="dark" />
+            <div>
+              <h2 id="auth-modal-title" className="text-base font-display font-bold">
+                NINECARGO Account Access
+              </h2>
+              <p className="text-xs text-slate-300">Delivering Beyond Borders. · ninecargo.com</p>
+            </div>
           </div>
           <button
             type="button"

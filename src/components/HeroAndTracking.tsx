@@ -148,7 +148,7 @@ export function HeroAndTracking({
             <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
               <div className="space-y-4">
                 <p className="text-xs font-medium tracking-wider text-slate-300 uppercase">
-                  LOADBAZE International Courier · Europe ↔ United States & Canada · loadbaze.com
+                  NINECARGO International Courier · Europe ↔ United States & Canada · ninecargo.com
                 </p>
                 <h1
                   className="font-display font-bold tracking-tight text-white leading-[1.08] max-w-2xl"
@@ -367,7 +367,7 @@ export function HeroAndTracking({
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center bg-gradient-to-br from-[#0B1F3A] to-[#1E3A5F]">
                     <Package className="w-12 h-12 text-slate-300 mb-3" />
-                    <p className="text-sm font-medium text-slate-200">LOADBAZE Global Courier Network</p>
+                    <p className="text-sm font-medium text-slate-200">NINECARGO Global Courier Network</p>
                   </div>
                 )}
                 <div className="absolute inset-0 bg-gradient-to-t from-[#0B1F3A]/85 via-[#0B1F3A]/20 to-transparent" />
@@ -573,7 +573,7 @@ export function HeroAndTracking({
                   </span>
                   <span className="mx-2 text-slate-300">·</span>
                   <span className="font-mono text-[#0B1F3A]">
-                    {trackingResult.carrierIntegrationMode || 'LOADBAZE Courier Network'}
+                    {trackingResult.carrierIntegrationMode || 'NINECARGO Courier Network'}
                   </span>
                 </div>
                 <div className="font-mono text-[11px] text-slate-500">
@@ -651,10 +651,10 @@ export function HeroAndTracking({
                 </div>
               )}
 
-              {/* 15-Stage LOADBAZE Tracking Lifecycle */}
+              {/* 15-Stage NINECARGO Tracking Lifecycle */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between text-xs text-slate-500">
-                  <span>15-Stage LOADBAZE Tracking Lifecycle</span>
+                  <span>15-Stage NINECARGO Tracking Lifecycle</span>
                   <span className="tabular-nums font-medium text-slate-700">
                     Stage {currentStageIndex + 1} of {SHIPMENT_STATUSES.length}
                   </span>

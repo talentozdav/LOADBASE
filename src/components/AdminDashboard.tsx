@@ -99,7 +99,7 @@ const ROLE_PORTAL_TITLES: Record<UserRole, string> = {
   operations_admin: 'Operations Administrator Portal',
   warehouse_staff: 'Warehouse & Hub Sorting Portal',
   collection_courier: 'Collection Courier Run Sheet',
-  delivery_driver: 'LOADBAZE Driver Delivery App',
+  delivery_driver: 'NINECARGO Driver Delivery App',
   customer_support: 'Customer Support & Claims Desk',
   finance_officer: 'Finance, Tariffs & Ledger Portal',
   customer: 'Customer Portal',
@@ -119,7 +119,7 @@ const ROLE_ALLOWED_SCANS: Record<UserRole, ShipmentStatus[]> = {
     'Received at destination facility',
     'Assigned to delivery driver',
   ],
-  collection_courier: ['Collection scheduled', 'Collected by Loadbaze', 'Received at origin facility'],
+  collection_courier: ['Collection scheduled', 'Collected by NineCargo', 'Received at origin facility'],
   delivery_driver: ['Assigned to delivery driver', 'Out for delivery', 'Delivery attempted', 'Delivered'],
   customer_support: [],
   finance_officer: [],
@@ -350,7 +350,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
         const detector = new BarcodeDetectorCtor({
           formats: ['qr_code', 'code_128', 'code_39', 'ean_13'],
         });
-        setCameraInfo('Point camera at a LOADBAZE QR code or linear barcode...');
+        setCameraInfo('Point camera at a NINECARGO QR code or linear barcode...');
         intervalId = window.setInterval(async () => {
           if (!videoRef.current || videoRef.current.readyState < 2) return;
           try {
@@ -2253,7 +2253,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
               <div className="space-y-1">
                 <div>
                   <strong className="text-[#0B1F3A]">Transparent Infrastructure & Linehaul Status: </strong>
-                  LOADBAZE operates its own courier network and keeps all database, auth, storage, maps, linehaul, and payment credentials strictly server-side.
+                  NINECARGO operates its own courier network and keeps all database, auth, storage, maps, linehaul, and payment credentials strictly server-side.
                 </div>
                 {overview.supabase && (
                   <div className="text-xs font-mono text-slate-600">

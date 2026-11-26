@@ -1,7 +1,7 @@
 export const SHIPMENT_STATUSES = [
   'Shipment booking',
   'Collection scheduled',
-  'Collected by Loadbaze',
+  'Collected by NineCargo',
   'Received at origin facility',
   'Sorted and processed',
   'Export customs processing',
@@ -255,7 +255,7 @@ export interface ShipmentRecord {
   events: TrackingEvent[];
   invoiceId: string;
   deliveryPreferences?: DeliveryPreferences;
-  carrierIntegrationMode: 'LOADBAZE Courier Network';
+  carrierIntegrationMode: 'NINECARGO Courier Network';
   isDemoShipment?: boolean;
   dataSource?: 'supabase_postgresql' | 'local_demo_store';
   driverGps?: DriverGpsSnapshot;

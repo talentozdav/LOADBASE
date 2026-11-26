@@ -1,4 +1,4 @@
--- LOADBAZE Tracking Engine Hardening (Immutable Tracking Events, Facility Transfers, POD & GPS)
+-- NINECARGO Tracking Engine Hardening (Immutable Tracking Events, Facility Transfers, POD & GPS)
 -- Run after 0001_loadbaze_core.sql
 
 -- 1. Extend facility_type enum with all 6 operational facility categories
@@ -23,7 +23,7 @@ ALTER TABLE public.tracking_events
   ADD COLUMN IF NOT EXISTS staff_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
   ADD COLUMN IF NOT EXISTS failed_delivery_reason TEXT;
 
--- Expand scan_method check constraint strictly to LOADBAZE proprietary methods
+-- Expand scan_method check constraint strictly to NINECARGO proprietary methods
 ALTER TABLE public.tracking_events DROP CONSTRAINT IF EXISTS tracking_events_scan_method_check;
 ALTER TABLE public.tracking_events
   ADD CONSTRAINT tracking_events_scan_method_check

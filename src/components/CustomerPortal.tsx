@@ -461,7 +461,7 @@ export function CustomerPortal({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `loadbaze_gdpr_export_${user.id}.json`;
+    a.download = `ninecargo_gdpr_export_${user.id}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };

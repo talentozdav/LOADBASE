@@ -198,7 +198,7 @@ export default function App() {
               {legalModal === 'privacy' ? (
                 <>
                   <p>
-                    LOADBAZE International Courier B.V. (https://loadbaze.com) processes shipper, consignee, and customs declaration data strictly to fulfill international parcel transport, customs clearance, and regulatory compliance obligations (GDPR Article 6(1)(b) and 6(1)(c)).
+                    NINECARGO International Courier B.V. (https://ninecargo.com) processes shipper, consignee, and customs declaration data strictly to fulfill international parcel transport, customs clearance, and regulatory compliance obligations (GDPR Article 6(1)(b) and 6(1)(c)).
                   </p>
                   <p>
                     Authenticated users may export their personal records in machine-readable JSON format directly from the Customer Portal under Delivery Prefs & GDPR. Session tokens are retained strictly in volatile browser memory and cleared on sign-out.

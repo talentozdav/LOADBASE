@@ -321,19 +321,19 @@ function createSeedState(): StoreState {
         preferredWindow: '09:00 – 12:00 Local',
         deliveryInstructions: 'Deliver to Suite 1400 receiving desk.',
       },
-      carrierIntegrationMode: 'LOADBAZE Courier Network',
+      carrierIntegrationMode: 'NINECARGO Courier Network',
       isDemoShipment: true,
       events: [
         { id: 'ev_1', status: 'Shipment booking', location: 'Frankfurt, DE', facilityCode: 'FRA-HUB-01', scanMethod: 'System Event', timestamp: isoAgo(52), notes: 'Electronic waybill & HS 9031.49.90 pre-clearance created.', handler: 'Customer Portal' },
         { id: 'ev_2', status: 'Collection scheduled', location: 'Frankfurt, DE', facilityCode: 'FRA-HUB-01', scanMethod: 'System Event', timestamp: isoAgo(50), notes: 'Collection route assigned to DE Courier Van 14.', handler: 'Dispatch Engine' },
-        { id: 'ev_3', status: 'Collected by Loadbaze', location: 'Frankfurt, DE', facilityCode: 'FRA-HUB-01', scanMethod: 'Barcode Scan', timestamp: isoAgo(47), notes: '2 sealed parcels scanned at shipper dock by Loadbaze courier.', handler: 'Courier M. Weber', operatorRole: 'collection_courier' },
+        { id: 'ev_3', status: 'Collected by NineCargo', location: 'Frankfurt, DE', facilityCode: 'FRA-HUB-01', scanMethod: 'Barcode Scan', timestamp: isoAgo(47), notes: '2 sealed parcels scanned at shipper dock by NineCargo courier.', handler: 'Courier M. Weber', operatorRole: 'collection_courier' },
         { id: 'ev_4', status: 'Received at origin facility', location: 'Frankfurt CargoCity Origin Sorting Hub (Frankfurt, DE)', facilityCode: 'FRA-HUB-01', scanMethod: 'Barcode Scan', timestamp: isoAgo(44), notes: 'Automated induction scan verified: 34.5 kg.', handler: 'Warehouse Sort FRA-04', operatorRole: 'warehouse_staff' },
         { id: 'ev_5', status: 'Sorted and processed', location: 'Frankfurt CargoCity Origin Sorting Hub (Frankfurt, DE)', facilityCode: 'FRA-HUB-01', scanMethod: 'Barcode Scan', timestamp: isoAgo(43), notes: 'Sorted onto North Atlantic Air ULD cage JFK-02.', handler: 'Warehouse Sort FRA-04', operatorRole: 'warehouse_staff' },
         { id: 'ev_6', status: 'Export customs processing', location: 'Frankfurt CargoCity Origin Sorting Hub (Frankfurt, DE)', facilityCode: 'FRA-HUB-01', scanMethod: 'Barcode Scan', timestamp: isoAgo(41), notes: 'EU AES export declaration MRN released.', handler: 'Warehouse Export Desk', operatorRole: 'warehouse_staff' },
         { id: 'ev_7', status: 'Departed origin country', location: 'Frankfurt Airport Airside Gateway (Frankfurt, DE)', facilityCode: 'FRA-HUB-01', scanMethod: 'Linehaul Milestone', timestamp: isoAgo(38), notes: 'ULD loaded onto commercial cargo flight LH-8160.', handler: 'Air Linehaul Ops' },
         { id: 'ev_8', status: 'International transit', location: 'North Atlantic Air Corridor (FRA → JFK)', facilityCode: 'FRA-HUB-01', scanMethod: 'Linehaul Milestone', timestamp: isoAgo(34), notes: 'In commercial transatlantic flight transit to New York JFK.', handler: 'Air Linehaul Ops' },
-        { id: 'ev_9', status: 'Arrived in destination country', location: 'New York JFK Gateway (New York, US)', facilityCode: 'JFK-IDC-02', scanMethod: 'Linehaul Milestone', timestamp: isoAgo(20), notes: 'Aircraft landed at JFK; ULD transferred to Loadbaze customs bond.', handler: 'JFK Ramp Ops' },
-        { id: 'ev_10', status: 'Import customs processing', location: 'New York JFK Destination Sorting Hub (New York, US)', facilityCode: 'JFK-IDC-02', scanMethod: 'QR Scan', timestamp: isoAgo(2), notes: 'US CBP formal entry under final Loadbaze brokerage release.', handler: 'Customs Brokerage', operatorRole: 'warehouse_staff' },
+        { id: 'ev_9', status: 'Arrived in destination country', location: 'New York JFK Gateway (New York, US)', facilityCode: 'JFK-IDC-02', scanMethod: 'Linehaul Milestone', timestamp: isoAgo(20), notes: 'Aircraft landed at JFK; ULD transferred to NineCargo customs bond.', handler: 'JFK Ramp Ops' },
+        { id: 'ev_10', status: 'Import customs processing', location: 'New York JFK Destination Sorting Hub (New York, US)', facilityCode: 'JFK-IDC-02', scanMethod: 'QR Scan', timestamp: isoAgo(2), notes: 'US CBP formal entry under final NineCargo brokerage release.', handler: 'Customs Brokerage', operatorRole: 'warehouse_staff' },
       ],
     },
     {
@@ -341,7 +341,7 @@ function createSeedState(): StoreState {
       trackingNumber: 'LBZ-USEU-731044',
       barcodePayload: 'LBZ|USEU|731044|EWR-DEP-04|AMS-IDC-01|STD',
       customerId: demoCustomerId,
-      customerEmail: 'elena.vance@demo.loadbaze.com',
+      customerEmail: 'elena.vance@demo.ninecargo.com',
       senderName: 'Marcus Sterling',
       senderCompany: 'Boston BioDiagnostics',
       senderCity: 'Boston',
@@ -385,11 +385,11 @@ function createSeedState(): StoreState {
         preferredWindow: '09:00 – 13:00 Local',
         deliveryInstructions: 'Call reception upon arrival at Zuidas Tower B.',
       },
-      carrierIntegrationMode: 'LOADBAZE Courier Network',
+      carrierIntegrationMode: 'NINECARGO Courier Network',
       isDemoShipment: true,
       events: [
         { id: 'ev_21', status: 'Shipment booking', location: 'Boston, US', facilityCode: 'EWR-DEP-04', scanMethod: 'System Event', timestamp: isoAgo(96), notes: 'Label & Commercial Invoice generated.', handler: 'Customer Portal' },
-        { id: 'ev_22', status: 'Collected by Loadbaze', location: 'Boston, US', facilityCode: 'EWR-DEP-04', scanMethod: 'Barcode Scan', timestamp: isoAgo(90), notes: 'Collected from Boston BioDiagnostics dock by Loadbaze.', handler: 'Courier R. Diaz', operatorRole: 'collection_courier' },
+        { id: 'ev_22', status: 'Collected by NineCargo', location: 'Boston, US', facilityCode: 'EWR-DEP-04', scanMethod: 'Barcode Scan', timestamp: isoAgo(90), notes: 'Collected from Boston BioDiagnostics dock by NineCargo.', handler: 'Courier R. Diaz', operatorRole: 'collection_courier' },
         { id: 'ev_23', status: 'Received at origin facility', location: 'Newark Metro Local Delivery Depot (Newark, US)', facilityCode: 'EWR-DEP-04', scanMethod: 'Barcode Scan', timestamp: isoAgo(84), notes: 'Inducted at Newark depot.', handler: 'EWR Sort Team', operatorRole: 'warehouse_staff' },
         { id: 'ev_24', status: 'Sorted and processed', location: 'Newark Metro Local Delivery Depot (Newark, US)', facilityCode: 'EWR-DEP-04', scanMethod: 'Barcode Scan', timestamp: isoAgo(80), notes: 'Sorted onto EU North outbound cage.', handler: 'EWR Sort Team', operatorRole: 'warehouse_staff' },
         { id: 'ev_25', status: 'Departed origin country', location: 'Newark Airside Linehaul (Newark, US)', facilityCode: 'EWR-DEP-04', scanMethod: 'Linehaul Milestone', timestamp: isoAgo(72), notes: 'Departed Newark for Amsterdam Schiphol.', handler: 'Air Linehaul Ops' },
@@ -443,7 +443,7 @@ function createSeedState(): StoreState {
       createdAt: isoAgo(220),
       updatedAt: isoAgo(8),
       invoiceId: 'inv_103',
-      carrierIntegrationMode: 'LOADBAZE Courier Network',
+      carrierIntegrationMode: 'NINECARGO Courier Network',
       isDemoShipment: true,
       events: [
         { id: 'ev_41', status: 'Shipment booking', location: 'Paris, FR', facilityCode: 'CDG-COL-01', scanMethod: 'System Event', timestamp: isoAgo(220), notes: 'Bill of Lading & EUR.1 origin certificate issued.', handler: 'Customer Portal' },
@@ -458,7 +458,7 @@ function createSeedState(): StoreState {
       trackingNumber: 'LBZ-GBUS-304912',
       barcodePayload: 'LBZ|GBUS|304912|LHR-CUST-01|ORD-DEP-05|AIR',
       customerId: demoCustomerId,
-      customerEmail: 'elena.vance@demo.loadbaze.com',
+      customerEmail: 'elena.vance@demo.ninecargo.com',
       senderName: 'Oliver Wright',
       senderCompany: 'Thames Industrial Components',
       senderCity: 'London',
@@ -502,7 +502,7 @@ function createSeedState(): StoreState {
         preferredWindow: '08:00 – 12:00 Local',
         deliveryInstructions: 'Deliver to West Loop loading bay.',
       },
-      carrierIntegrationMode: 'LOADBAZE Courier Network',
+      carrierIntegrationMode: 'NINECARGO Courier Network',
       isDemoShipment: true,
       proofOfDelivery: {
         signedBy: 'R. Callahan (Receiving Supervisor)',
@@ -570,7 +570,7 @@ function createSeedState(): StoreState {
       trackingNumber: 'LBZ-USEU-731044',
       customerId: demoCustomerId,
       customerName: 'Elena Vance',
-      customerEmail: 'elena.vance@demo.loadbaze.com',
+      customerEmail: 'elena.vance@demo.ninecargo.com',
       amountUsd: 194.2,
       breakdown: { baseFreightUsd: 129.6, fuelSurchargeUsd: 15.55, customsBrokerageUsd: 22, insuranceUsd: 27.05, discountUsd: 0 },
       status: 'unpaid',
@@ -599,7 +599,7 @@ function createSeedState(): StoreState {
       trackingNumber: 'LBZ-GBUS-304912',
       customerId: demoCustomerId,
       customerName: 'Elena Vance',
-      customerEmail: 'elena.vance@demo.loadbaze.com',
+      customerEmail: 'elena.vance@demo.ninecargo.com',
       amountUsd: 985.4,
       breakdown: { baseFreightUsd: 757.5, fuelSurchargeUsd: 113.63, customsBrokerageUsd: 65, insuranceUsd: 110.4, discountUsd: 61.13 },
       status: 'paid',
@@ -613,8 +613,8 @@ function createSeedState(): StoreState {
     users: [
       {
         id: demoCustomerId,
-        email: 'elena.vance@demo.loadbaze.com',
-        passwordHash: hashPassword('LoadbazeDemo!2026'),
+        email: 'elena.vance@demo.ninecargo.com',
+        passwordHash: hashPassword('NineCargoDemo!2026'),
         fullName: 'Elena Vance',
         role: 'customer',
         accountType: 'individual',
@@ -634,7 +634,7 @@ function createSeedState(): StoreState {
       {
         id: demoBusinessId,
         email: 'logistics@kestrel-optics.de',
-        passwordHash: hashPassword('LoadbazeBiz!2026'),
+        passwordHash: hashPassword('NineCargoBiz!2026'),
         fullName: 'Henrik Lindqvist',
         role: 'customer',
         accountType: 'business',
@@ -707,7 +707,7 @@ function createSeedState(): StoreState {
         postalCode: '1082 PP',
         country: 'NL',
         phone: '+31 20 555 0188',
-        email: 'elena.vance@demo.loadbaze.com',
+        email: 'elena.vance@demo.ninecargo.com',
         isDefault: true,
       },
       {
@@ -742,7 +742,7 @@ function createSeedState(): StoreState {
         responses: [
           {
             id: 'resp_1',
-            authorName: 'LOADBAZE Customs Desk',
+            authorName: 'NINECARGO Customs Desk',
             authorRole: 'customer_support',
             message: 'CBP entry packet is verified and prioritized for morning release at JFK-IDC-02.',
             timestamp: isoAgo(3),
@@ -776,11 +776,11 @@ function createSeedState(): StoreState {
       {
         id: 'aud_101',
         actorId: 'system',
-        actorEmail: 'system@loadbaze.com',
+        actorEmail: 'system@ninecargo.com',
         actorRole: 'system',
         action: 'COURIER_NETWORK_INITIALIZED',
         target: '9 Europe & North America Facilities',
-        details: 'Initialized independent LOADBAZE courier facilities, 15-stage tracking lifecycle, and demo parcels.',
+        details: 'Initialized independent NINECARGO courier facilities, 15-stage tracking lifecycle, and demo parcels.',
         ip: '127.0.0.1',
         timestamp: isoAgo(52),
       },
@@ -816,7 +816,10 @@ class StoreManager {
                 ['Sorting Hub', 'International Distribution Centre', 'Customs Processing Centre', 'Delivery Depot', 'Partner Courier Location'].includes(f.type)
             );
           const hasLegacyStatus = parsed.shipments.some(
-            (sh) => !SHIPMENT_STATUSES.includes(sh.status) || sh.recipientCountry === 'NG'
+            (sh) =>
+              !SHIPMENT_STATUSES.includes(sh.status) ||
+              sh.recipientCountry === 'NG' ||
+              sh.carrierIntegrationMode !== 'NINECARGO Courier Network'
           );
           const hasLegacyZones =
             !Array.isArray(parsed.zoneConfigs) ||

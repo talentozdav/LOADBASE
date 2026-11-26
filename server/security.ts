@@ -150,12 +150,12 @@ export function isStaffRole(role: UserRole): boolean {
   return STAFF_ROLES.includes(role);
 }
 
-// Per-role allowed barcode scan transitions across LOADBAZE's 15-stage lifecycle
+// Per-role allowed barcode scan transitions across NINECARGO's 15-stage lifecycle
 export const ROLE_ALLOWED_SCAN_STATUSES: Record<UserRole, ShipmentStatus[]> = {
   super_admin: [
     'Shipment booking',
     'Collection scheduled',
-    'Collected by Loadbaze',
+    'Collected by NineCargo',
     'Received at origin facility',
     'Sorted and processed',
     'Export customs processing',
@@ -172,7 +172,7 @@ export const ROLE_ALLOWED_SCAN_STATUSES: Record<UserRole, ShipmentStatus[]> = {
   operations_admin: [
     'Shipment booking',
     'Collection scheduled',
-    'Collected by Loadbaze',
+    'Collected by NineCargo',
     'Received at origin facility',
     'Sorted and processed',
     'Export customs processing',
@@ -199,7 +199,7 @@ export const ROLE_ALLOWED_SCAN_STATUSES: Record<UserRole, ShipmentStatus[]> = {
   ],
   collection_courier: [
     'Collection scheduled',
-    'Collected by Loadbaze',
+    'Collected by NineCargo',
     'Received at origin facility',
   ],
   delivery_driver: [

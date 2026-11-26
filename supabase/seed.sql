@@ -1,4 +1,4 @@
--- LOADBAZE Idempotent Reference Data Seed (Europe & North America Facilities, Service Rates, Zones, Compliance)
+-- NINECARGO Idempotent Reference Data Seed (Europe & North America Facilities, Service Rates, Zones, Compliance)
 
 INSERT INTO public.facilities (code, name, type, city, country, address, operating_hours, active)
 VALUES

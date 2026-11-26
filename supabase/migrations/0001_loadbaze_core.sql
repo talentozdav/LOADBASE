@@ -1,5 +1,5 @@
--- LOADBAZE International Courier Platform — Supabase PostgreSQL Schema, RLS & Storage
--- Canonical Domain: https://loadbaze.com
+-- NINECARGO International Courier Platform — Supabase PostgreSQL Schema, RLS & Storage
+-- Canonical Domain: https://ninecargo.com
 -- Run in Supabase SQL Editor or via Supabase CLI (`supabase db push`)
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
@@ -35,7 +35,7 @@ DO $$ BEGIN
   CREATE TYPE public.shipment_stage AS ENUM (
     'Shipment booking',
     'Collection scheduled',
-    'Collected by Loadbaze',
+    'Collected by NineCargo',
     'Received at origin facility',
     'Sorted and processed',
     'Export customs processing',
@@ -237,7 +237,7 @@ CREATE TABLE IF NOT EXISTS public.shipments (
   current_location TEXT NOT NULL,
   estimated_delivery TIMESTAMPTZ NOT NULL,
   delivery_preferences JSONB,
-  carrier_integration_mode TEXT NOT NULL DEFAULT 'LOADBAZE Courier Network',
+  carrier_integration_mode TEXT NOT NULL DEFAULT 'NINECARGO Courier Network',
   proof_of_delivery JSONB,
   document_storage_paths JSONB NOT NULL DEFAULT '{}'::jsonb,
   shipment_image_paths TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],

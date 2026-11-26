@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import type { PublicUserProfile, UserRole } from '../types/logistics.ts';
+import { BrandLogo } from './BrandLogo.tsx';
 
 interface NavbarProps {
   user: PublicUserProfile | null;
@@ -74,20 +75,8 @@ export function Navbar({
           }}
           className="inline-flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-[#0B1F3A] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] rounded"
         >
-          <svg
-            width="30"
-            height="30"
-            viewBox="0 0 30 30"
-            fill="none"
-            aria-hidden="true"
-            className="shrink-0"
-          >
-            <rect x="2" y="2" width="26" height="26" rx="5" fill="#0B1F3A" />
-            <path d="M8 9H13.5V19H22V22H8V9Z" fill="#FFFFFF" />
-            <path d="M16 9H22V15" stroke="#EA580C" strokeWidth="2.4" strokeLinecap="square" />
-            <path d="M15.5 15.5L21.5 9.5" stroke="#EA580C" strokeWidth="2.4" strokeLinecap="round" />
-          </svg>
-          <span className="tracking-tight font-extrabold">LOADBAZE</span>
+          <BrandLogo size={32} />
+          <span className="tracking-tight font-extrabold">NINECARGO</span>
         </button>
 
         {/* Zone 2: Concise single-line navigation links */}

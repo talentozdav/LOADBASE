@@ -40,10 +40,10 @@ export function CourierLabelModal({ shipment, invoice, onClose }: CourierLabelMo
             <div className="flex items-start justify-between border-b-2 border-[#0B1F3A] pb-3">
               <div>
                 <div className="text-base font-display font-extrabold text-[#0B1F3A] tracking-tight">
-                  LOADBAZE COURIER
+                  NINECARGO COURIER
                 </div>
                 <div className="text-[11px] font-medium text-slate-500">
-                  Delivering Beyond Borders. · loadbaze.com
+                  Delivering Beyond Borders. · ninecargo.com
                 </div>
                 <div className="text-xs font-semibold text-slate-700 mt-0.5">{shipment.serviceName}</div>
               </div>
@@ -105,7 +105,7 @@ export function CourierLabelModal({ shipment, invoice, onClose }: CourierLabelMo
             <div className="text-[11px] font-mono text-slate-500 text-center space-y-0.5">
               <div>SCAN PAYLOAD: {shipment.barcodePayload}</div>
               <div>
-                {shipment.isDemoShipment ? 'DEMONSTRATION WAYBILL' : 'LOADBAZE LIVE WAYBILL'} · LOADBAZE COURIER NETWORK
+                {shipment.isDemoShipment ? 'DEMONSTRATION WAYBILL' : 'NINECARGO LIVE WAYBILL'} · NINECARGO COURIER NETWORK
               </div>
             </div>
           </div>
