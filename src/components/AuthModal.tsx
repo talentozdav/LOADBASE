@@ -19,7 +19,7 @@ export function AuthModal({
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
-  const [tab, setTab] = useState<'login' | 'register' | 'admin'>('login');
+  const [tab, setTab] = useState<'login' | 'register' | 'admin' | 'reset'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
@@ -27,9 +27,20 @@ export function AuthModal({
   const [companyName, setCompanyName] = useState('');
   const [country, setCountry] = useState('DE');
   const [passcode, setPasscode] = useState('');
-  const [adminStatus, setAdminStatus] = useState<{ adminClaimed: boolean; envPasscodeActive: boolean }>({
+  const [resetToken, setResetToken] = useState('');
+  const [newResetPassword, setNewResetPassword] = useState('');
+  const [resetRequested, setResetRequested] = useState(false);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const [adminStatus, setAdminStatus] = useState<{
+    adminClaimed: boolean;
+    envPasscodeActive: boolean;
+    bootstrapConfigured?: boolean;
+    demoAccountsEnabled?: boolean;
+  }>({
     adminClaimed: false,
     envPasscodeActive: false,
+    bootstrapConfigured: true,
+    demoAccountsEnabled: true,
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,6 +48,7 @@ export function AuthModal({
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setResetMessage(null);
     if (initialMode === 'register_business') {
       setTab('register');
       setAccountType('business');
@@ -48,7 +60,12 @@ export function AuthModal({
     } else {
       setTab('login');
     }
-    apiRequest<{ adminClaimed: boolean; envPasscodeActive: boolean }>('/api/auth/admin-status')
+    apiRequest<{
+      adminClaimed: boolean;
+      envPasscodeActive: boolean;
+      bootstrapConfigured?: boolean;
+      demoAccountsEnabled?: boolean;
+    }>('/api/auth/admin-status')
       .then(setAdminStatus)
       .catch(() => {});
   }, [open, initialMode]);
@@ -137,6 +154,46 @@ export function AuthModal({
     }
   };
 
+  const handleRequestReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    setResetMessage(null);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/auth/password-reset/request', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      });
+      setResetRequested(true);
+      setResetMessage(res.message);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to request password reset.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/auth/password-reset/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ token: resetToken, newPassword: newResetPassword }),
+      });
+      setResetMessage(res.message);
+      setResetRequested(false);
+      setResetToken('');
+      setNewResetPassword('');
+      setTab('login');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Password reset confirmation failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div
@@ -212,6 +269,12 @@ export function AuthModal({
             </div>
           )}
 
+          {resetMessage && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-900">
+              {resetMessage}
+            </div>
+          )}
+
           {tab === 'login' && (
             <>
               <form onSubmit={handleLogin} className="space-y-4">
@@ -229,9 +292,21 @@ export function AuthModal({
                   />
                 </div>
                 <div>
-                  <label htmlFor="login-pw" className="block text-xs font-medium text-slate-700 mb-1">
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label htmlFor="login-pw" className="block text-xs font-medium text-slate-700">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('reset');
+                        setError(null);
+                      }}
+                      className="text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <input
                     id="login-pw"
                     type="password"
@@ -250,30 +325,94 @@ export function AuthModal({
                 </button>
               </form>
 
-              <div className="pt-4 border-t border-slate-200 space-y-2">
-                <p className="text-xs font-medium text-slate-500">
-                  Preview Customer Portal with Demonstration Accounts:
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleDemoLogin('individual')}
-                    className="py-2 px-3 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-800 cursor-pointer"
-                  >
-                    Demo Individual
-                  </button>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleDemoLogin('business')}
-                    className="py-2 px-3 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-800 cursor-pointer"
-                  >
-                    Demo Business (14% Off)
-                  </button>
+              {adminStatus.demoAccountsEnabled !== false && (
+                <div className="pt-4 border-t border-slate-200 space-y-2">
+                  <p className="text-xs font-medium text-slate-500">
+                    Preview Customer Portal with Demonstration Accounts:
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleDemoLogin('individual')}
+                      className="py-2 px-3 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-800 cursor-pointer"
+                    >
+                      Demo Individual
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleDemoLogin('business')}
+                      className="py-2 px-3 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-800 cursor-pointer"
+                    >
+                      Demo Business (14% Off)
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </>
+          )}
+
+          {tab === 'reset' && (
+            <div className="space-y-4">
+              <form onSubmit={handleRequestReset} className="space-y-3">
+                <p className="text-xs text-slate-600">
+                  Enter your account email to request a time-limited password reset token.
+                </p>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Account email"
+                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                />
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full h-10 text-sm font-semibold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded-md cursor-pointer"
+                >
+                  {loading ? 'Sending...' : 'Request Reset Token'}
+                </button>
+              </form>
+
+              {resetRequested && (
+                <form onSubmit={handleConfirmReset} className="pt-3 border-t border-slate-200 space-y-3">
+                  <input
+                    type="text"
+                    required
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    placeholder="Paste reset token"
+                    className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newResetPassword}
+                    onChange={(e) => setNewResetPassword(e.target.value)}
+                    placeholder="New password (8+ chars)"
+                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                  />
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full h-10 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md cursor-pointer"
+                  >
+                    Set New Password
+                  </button>
+                </form>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setTab('login')}
+                className="text-xs text-slate-600 hover:underline cursor-pointer"
+              >
+                ← Back to Sign In
+              </button>
+            </div>
           )}
 
           {tab === 'register' && (
@@ -389,7 +528,7 @@ export function AuthModal({
 
           {tab === 'admin' && (
             <div className="space-y-4">
-              {adminStatus.adminClaimed && !adminStatus.envPasscodeActive ? (
+              {adminStatus.adminClaimed ? (
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-700 space-y-2">
                   <div className="flex items-center gap-2 font-semibold text-[#0B1F3A]">
                     <Lock className="w-4 h-4" />
@@ -406,7 +545,7 @@ export function AuthModal({
                     <span>
                       {adminStatus.envPasscodeActive
                         ? 'Enter your configured ADMIN_BOOTSTRAP_PASSCODE to initialize Super Admin access.'
-                        : 'First-Run Setup: Claim the initial Super Admin account for Operations, Rate Engine, and RBAC administration.'}
+                        : 'Enter the one-time bootstrap setup token from the server startup log (or configure ADMIN_BOOTSTRAP_PASSCODE) to claim Super Admin access.'}
                     </span>
                   </div>
 
@@ -439,33 +578,31 @@ export function AuthModal({
                   </div>
                   <div>
                     <label htmlFor="adm-pw" className="block text-xs font-medium text-slate-700 mb-1">
-                      Choose Password (min. 8 chars)
+                      Choose Password (min. 10 chars)
                     </label>
                     <input
                       id="adm-pw"
                       type="password"
                       required
-                      minLength={8}
+                      minLength={10}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
                     />
                   </div>
-                  {adminStatus.envPasscodeActive && (
-                    <div>
-                      <label htmlFor="adm-code" className="block text-xs font-medium text-slate-700 mb-1">
-                        Bootstrap Passcode
-                      </label>
-                      <input
-                        id="adm-code"
-                        type="password"
-                        required
-                        value={passcode}
-                        onChange={(e) => setPasscode(e.target.value)}
-                        className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
-                      />
-                    </div>
-                  )}
+                  <div>
+                    <label htmlFor="adm-code" className="block text-xs font-medium text-slate-700 mb-1">
+                      Bootstrap Passcode / One-Time Setup Token
+                    </label>
+                    <input
+                      id="adm-code"
+                      type="password"
+                      required
+                      value={passcode}
+                      onChange={(e) => setPasscode(e.target.value)}
+                      className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                  </div>
                   <button
                     type="submit"
                     disabled={loading}

@@ -1,33 +1,61 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { UserRole } from '../src/types/logistics.ts';
 import type { AuthTokenPayload } from './security.ts';
+import { SERVER_BRAND } from './brand.ts';
 
 let cachedAdminClient: SupabaseClient | null = null;
+
+export type PersistenceMode = 'supabase_postgresql' | 'local_dev_store' | 'unavailable';
 
 export interface SupabaseConfigStatus {
   urlConfigured: boolean;
   anonKeyConfigured: boolean;
   serviceRoleConfigured: boolean;
   ready: boolean;
+  persistenceMode: PersistenceMode;
   authMode: 'Supabase Auth + Local Hybrid' | 'Local HMAC + scrypt (Supabase Unconfigured)';
   storageMode: 'Supabase Private Buckets' | 'Unavailable (Supabase Unconfigured)';
-  databaseMode: 'Supabase PostgreSQL Ready' | 'Local JSON Fallback (Supabase Unconfigured)';
+  databaseMode:
+    | 'Supabase PostgreSQL Ready'
+    | 'Local JSON Dev Store (Non-Production)'
+    | 'Database Unavailable (Production Requires Supabase)';
+}
+
+export function getPersistenceMode(): PersistenceMode {
+  const urlConfigured = Boolean(process.env.SUPABASE_URL?.trim());
+  const serviceRoleConfigured = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
+  if (urlConfigured && serviceRoleConfigured) {
+    return 'supabase_postgresql';
+  }
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_LOCAL_DEV_STORE !== 'true') {
+    return 'unavailable';
+  }
+  return 'local_dev_store';
 }
 
 export function getSupabaseConfigStatus(): SupabaseConfigStatus {
   const urlConfigured = Boolean(process.env.SUPABASE_URL?.trim());
-  const anonKeyConfigured = Boolean(process.env.SUPABASE_ANON_KEY?.trim() || process.env.VITE_SUPABASE_ANON_KEY?.trim());
+  const anonKeyConfigured = Boolean(
+    process.env.SUPABASE_ANON_KEY?.trim() || process.env.VITE_SUPABASE_ANON_KEY?.trim()
+  );
   const serviceRoleConfigured = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
   const ready = urlConfigured && serviceRoleConfigured;
+  const persistenceMode = getPersistenceMode();
 
   return {
     urlConfigured,
     anonKeyConfigured,
     serviceRoleConfigured,
     ready,
+    persistenceMode,
     authMode: ready ? 'Supabase Auth + Local Hybrid' : 'Local HMAC + scrypt (Supabase Unconfigured)',
     storageMode: ready ? 'Supabase Private Buckets' : 'Unavailable (Supabase Unconfigured)',
-    databaseMode: ready ? 'Supabase PostgreSQL Ready' : 'Local JSON Fallback (Supabase Unconfigured)',
+    databaseMode:
+      persistenceMode === 'supabase_postgresql'
+        ? 'Supabase PostgreSQL Ready'
+        : persistenceMode === 'unavailable'
+        ? 'Database Unavailable (Production Requires Supabase)'
+        : 'Local JSON Dev Store (Non-Production)',
   };
 }
 
@@ -95,7 +123,8 @@ export async function testSupabaseLiveConnection(): Promise<{
     return {
       connected: false,
       status: 'not_configured',
-      message: 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured in server environment variables.',
+      message:
+        'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured in server environment variables.',
       tablesChecked: {},
       bucketsChecked: {},
       latencyMs: Date.now() - start,
@@ -114,12 +143,20 @@ export async function testSupabaseLiveConnection(): Promise<{
     'invoices',
     'payments',
     'support_tickets',
+    'pickups',
+    'cargo_manifests',
+    'payment_webhook_events',
+    'payment_audit_logs',
+    'notification_logs',
+    'app_bootstrap_state',
+    'auth_revoked_tokens',
+    'password_reset_tokens',
   ];
 
   const tablesChecked: Record<string, boolean> = {};
   const bucketsChecked: Record<string, boolean> = {
-    'loadbaze-documents': false,
-    'loadbaze-shipment-images': false,
+    [SERVER_BRAND.storageBuckets.documents]: false,
+    [SERVER_BRAND.storageBuckets.images]: false,
   };
 
   try {
@@ -148,7 +185,7 @@ export async function testSupabaseLiveConnection(): Promise<{
       return {
         connected: true,
         status: 'schema_incomplete',
-        message: `Connected to Supabase, but migration 0001_loadbaze_core.sql is incomplete. Missing tables: [${missingTables.join(', ')}]. Missing buckets: [${missingBuckets.join(', ')}].`,
+        message: `Connected to Supabase, but schema migration is incomplete. Missing tables: [${missingTables.join(', ')}]. Missing buckets: [${missingBuckets.join(', ')}]. Execute 0001_loadbaze_core.sql, 0002_tracking_engine_hardening.sql, and 0003_production_readiness.sql.`,
         tablesChecked,
         bucketsChecked,
         latencyMs: Date.now() - start,
@@ -158,7 +195,7 @@ export async function testSupabaseLiveConnection(): Promise<{
     return {
       connected: true,
       status: 'connected',
-      message: 'Verified live Supabase PostgreSQL schema (all 11 core tables) and private Storage buckets.',
+      message: `Verified live Supabase PostgreSQL schema (all ${requiredTables.length} tables) and private Storage buckets.`,
       tablesChecked,
       bucketsChecked,
       latencyMs: Date.now() - start,

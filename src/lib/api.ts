@@ -9,6 +9,13 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
+export function generateIdempotencyKey(prefix = 'nc'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export class ApiError extends Error {
   public status: number;
   constructor(message: string, status: number) {

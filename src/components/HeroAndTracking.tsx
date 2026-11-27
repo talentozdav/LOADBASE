@@ -132,7 +132,7 @@ export function HeroAndTracking({
   };
 
   const currentStageIndex = trackingResult
-    ? SHIPMENT_STATUSES.indexOf(trackingResult.status)
+    ? (SHIPMENT_STATUSES as readonly string[]).indexOf(trackingResult.status)
     : -1;
 
   const visibleFacilities =

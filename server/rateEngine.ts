@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   ComplianceRule,
   CountryInfo,
@@ -22,6 +23,14 @@ export const COUNTRIES: CountryInfo[] = [
   { code: 'CA', name: 'Canada', region: 'North America', zone: 'NA_CORE', customsRequired: true, primaryHub: 'Toronto Pearson International Hub (YYZ)', currency: 'CAD' },
 ];
 
+const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD'] as const;
+const FX_MULTIPLIERS: Record<(typeof SUPPORTED_CURRENCIES)[number], number> = {
+  USD: 1,
+  EUR: 0.92,
+  GBP: 0.79,
+  CAD: 1.38,
+};
+
 export function getCountry(code: string): CountryInfo {
   return COUNTRIES.find((c) => c.code === code) || COUNTRIES[0];
 }
@@ -39,6 +48,12 @@ export function calculateQuotes(
   const width = Math.max(1, Number(input.widthCm) || 15);
   const height = Math.max(1, Number(input.heightCm) || 10);
   const declaredValue = Math.max(0, Number(input.declaredValueUsd) || 0);
+  const currency: (typeof SUPPORTED_CURRENCIES)[number] = SUPPORTED_CURRENCIES.includes(
+    input.currency as (typeof SUPPORTED_CURRENCIES)[number]
+  )
+    ? (input.currency as (typeof SUPPORTED_CURRENCIES)[number])
+    : 'USD';
+  const fx = FX_MULTIPLIERS[currency];
 
   const matchingZone =
     zones.find(
@@ -76,6 +91,7 @@ export function calculateQuotes(
   for (const kw of compliance.prohibitedKeywords) {
     if (lowerCategory.includes(kw.toLowerCase())) {
       alerts.push(`Item category flagged under prohibited/restricted goods policy (${kw}).`);
+      blocked = true;
     }
   }
 
@@ -87,14 +103,19 @@ export function calculateQuotes(
 
   const isIntraEuFree =
     origin.zone === 'EU_CORE' && destination.zone === 'EU_CORE' && origin.code !== destination.code;
+  const customsApplies = !isIntraEuFree && origin.code !== destination.code;
 
-  const filteredRates = rates.filter((r) => {
+  const activeRates = rates.filter((r) => {
     if (!r.active) return false;
     if (input.methodId && r.id !== input.methodId) return false;
     return true;
   });
 
-  const activeRates = filteredRates.length > 0 ? filteredRates : rates.filter((r) => r.active);
+  if (activeRates.length === 0) {
+    return [];
+  }
+
+  const quoteExpiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
 
   return activeRates.map((rate) => {
     const dimWeight = Number(((length * width * height) / rate.dimDivisor).toFixed(2));
@@ -105,24 +126,32 @@ export function calculateQuotes(
         ? [...alerts, `Exceeds single-piece ${rate.maxWeightKg} kg limit; requires palletized consolidation.`]
         : [...alerts];
 
-    const baseFreight = Number(
+    const baseFreightUsd = Number(
       ((rate.baseFeeUsd + chargeableWeight * rate.perKgUsd) * matchingZone.multiplier).toFixed(2)
     );
-    const fuelSurcharge = Number(((baseFreight * rate.fuelSurchargePct) / 100).toFixed(2));
-    const customsFee = isIntraEuFree || origin.code === destination.code ? 0 : rate.customsBrokerageUsd;
-    const insurance = declaredValue > 100 ? Number(Math.max(12, declaredValue * 0.012).toFixed(2)) : 0;
+    const fuelSurchargeUsd = Number(((baseFreightUsd * rate.fuelSurchargePct) / 100).toFixed(2));
+    const handlingFeeUsd = chargeableWeight > 30 ? Number((14.5 + (chargeableWeight - 30) * 0.25).toFixed(2)) : 6.5;
+    const customsFeeUsd = customsApplies ? rate.customsBrokerageUsd : 0;
+    const insuranceUsd = declaredValue > 100 ? Number(Math.max(12, declaredValue * 0.012).toFixed(2)) : 0;
+    // Estimated customs duty/VAT reserve when cross-border customs applies and declared value > de minimis
+    const taxesUsd =
+      customsApplies && declaredValue > 200
+        ? Number((declaredValue * 0.045).toFixed(2))
+        : 0;
 
-    const subtotal = baseFreight + fuelSurcharge + customsFee + insurance;
+    const subtotalUsd = baseFreightUsd + fuelSurchargeUsd + handlingFeeUsd + customsFeeUsd + insuranceUsd + taxesUsd;
     const discountPct = input.isBusinessAccount
       ? Math.min(35, Math.max(0, input.negotiatedDiscountPct ?? 12))
       : 0;
-    const businessDiscount = Number(((subtotal * discountPct) / 100).toFixed(2));
-    const total = Number(Math.max(15, subtotal - businessDiscount).toFixed(2));
+    const businessDiscountUsd = Number((((baseFreightUsd + fuelSurchargeUsd) * discountPct) / 100).toFixed(2));
+    const totalUsd = Number(Math.max(15, subtotalUsd - businessDiscountUsd).toFixed(2));
 
     const minDays = Math.max(1, rate.minTransitDays + matchingZone.transitAdjustmentDays);
     const maxDays = Math.max(minDays + 1, rate.maxTransitDays + matchingZone.transitAdjustmentDays);
 
     return {
+      quoteId: `QT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      quoteExpiresAt,
       methodId: rate.id,
       serviceName: rate.name,
       transitEstimate: `${minDays}–${maxDays} business days`,
@@ -131,14 +160,18 @@ export function calculateQuotes(
       actualWeightKg: Number(actualWeight.toFixed(2)),
       dimensionalWeightKg: dimWeight,
       chargeableWeightKg: chargeableWeight,
-      baseFreightUsd: baseFreight,
-      fuelSurchargeUsd: fuelSurcharge,
-      customsBrokerageUsd: customsFee,
-      insuranceUsd: insurance,
-      businessDiscountUsd: businessDiscount,
-      totalUsd: total,
+      currency,
+      baseFreightUsd: Number((baseFreightUsd * fx).toFixed(2)),
+      fuelSurchargeUsd: Number((fuelSurchargeUsd * fx).toFixed(2)),
+      handlingFeeUsd: Number((handlingFeeUsd * fx).toFixed(2)),
+      customsBrokerageUsd: Number((customsFeeUsd * fx).toFixed(2)),
+      insuranceUsd: Number((insuranceUsd * fx).toFixed(2)),
+      taxesUsd: Number((taxesUsd * fx).toFixed(2)),
+      businessDiscountUsd: Number((businessDiscountUsd * fx).toFixed(2)),
+      totalUsd: Number((totalUsd * fx).toFixed(2)),
       corridorName: matchingZone.corridorName,
-      isDemoRateEngine: true,
+      rateSource: 'ninecargo_tariff_table',
+      isEstimated: true,
       complianceAlerts: overWeightNote,
       blocked,
     };

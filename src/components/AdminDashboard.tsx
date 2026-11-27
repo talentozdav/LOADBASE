@@ -22,6 +22,7 @@ import {
 import {
   SHIPMENT_STATUSES,
   type AuditLogRecord,
+  type CargoManifestRecord,
   type ComplianceRule,
   type FacilityRecord,
   type FacilityTransferRecord,
@@ -70,6 +71,7 @@ interface AdminOverviewResponse {
   };
   facilities: FacilityRecord[];
   drivers: Array<{ id: string; fullName: string; email: string; facilityCode?: string }>;
+  couriers?: Array<{ id: string; fullName: string; email: string; facilityCode?: string }>;
   staffMembers: Array<{
     id: string;
     fullName: string;
@@ -78,6 +80,7 @@ interface AdminOverviewResponse {
     assignedFacilityCode?: string;
   }>;
   facilityTransfers: FacilityTransferRecord[];
+  cargoManifests?: CargoManifestRecord[];
   facilityParcelCounts: Record<string, number>;
   rates: ServiceRateConfig[];
   zones: ZoneMultiplierConfig[];
@@ -146,8 +149,10 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
             ? 'scanner'
             : 'operations';
 
+  const isFieldCourier = user.role === 'delivery_driver' || user.role === 'collection_courier';
   const [tab, setTab] = useState<AdminTab>(defaultTab);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [facilities, setFacilities] = useState<FacilityRecord[]>([]);
   const [shipments, setShipments] = useState<ShipmentRecord[]>([]);
   const [driverAssignments, setDriverAssignments] = useState<{
     deliveries: ShipmentRecord[];
@@ -160,6 +165,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [offlineSettlementRef, setOfflineSettlementRef] = useState<Record<string, string>>({});
 
   // Barcode / Camera Scanner Workbench state
   const allowedScanStatuses = ROLE_ALLOWED_SCANS[user.role] || [];
@@ -169,6 +175,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
     facilityCode: user.assignedFacilityCode || 'FRA-HUB-01',
     scanMethod: 'Barcode Scan' as 'Barcode Scan' | 'QR Scan' | 'Camera Scan' | 'POD Signature',
     notes: '',
+    internalNotes: '',
     failedDeliveryReason: '',
     exceptionMessage: '',
     assignedDriverId: '',
@@ -232,6 +239,17 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
     assignedFacilityCode: 'FRA-HUB-01',
   });
 
+  // Linehaul Cargo Manifest form
+  const [manifestForm, setManifestForm] = useState({
+    transportMode: 'air_cargo' as CargoManifestRecord['transportMode'],
+    carrierPartner: 'Lufthansa Cargo / Atlas Air',
+    vesselOrFlightRef: '',
+    originFacilityCode: user.assignedFacilityCode || 'FRA-HUB-01',
+    destinationFacilityCode: 'JFK-IDC-02',
+    trackingNumbersText: '',
+    notes: '',
+  });
+
   const [restrictedInput, setRestrictedInput] = useState('');
   const [prohibitedInput, setProhibitedInput] = useState('');
   const [testingIntegrationId, setTestingIntegrationId] = useState<string | null>(null);
@@ -258,33 +276,56 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
   const loadAdminData = async () => {
     setError(null);
     try {
-      const [ov, shpRes, invRes, pkRes, tktRes, custRes] = await Promise.all([
+      if (isFieldCourier) {
+        const [drvRes, shpRes, facRes, pkRes] = await Promise.all([
+          apiRequest<{ deliveries: ShipmentRecord[]; pickups: PickupRequestRecord[] }>('/api/driver/assignments'),
+          apiRequest<{ shipments: ShipmentRecord[] }>('/api/shipments'),
+          apiRequest<{ facilities: FacilityRecord[] }>('/api/facilities'),
+          user.role === 'collection_courier'
+            ? apiRequest<{ pickups: PickupRequestRecord[] }>('/api/pickups')
+            : Promise.resolve({ pickups: [] as PickupRequestRecord[] }),
+        ]);
+        setDriverAssignments(drvRes);
+        setShipments(shpRes.shipments);
+        setFacilities(facRes.facilities);
+        setPickups(pkRes.pickups);
+        return;
+      }
+
+      const canReadCustomers = ['super_admin', 'operations_admin', 'finance_officer', 'customer_support'].includes(
+        user.role
+      );
+      const canReadAudit = ['super_admin', 'operations_admin', 'finance_officer'].includes(user.role);
+
+      const [ov, shpRes, invRes, pkRes, tktRes, custRes, audRes] = await Promise.all([
         apiRequest<AdminOverviewResponse>('/api/admin/overview'),
         apiRequest<{ shipments: ShipmentRecord[] }>('/api/shipments'),
         apiRequest<{ invoices: InvoiceRecord[] }>('/api/invoices'),
         apiRequest<{ pickups: PickupRequestRecord[] }>('/api/pickups'),
         apiRequest<{ tickets: SupportTicketRecord[] }>('/api/tickets'),
-        apiRequest<{ users: PublicUserProfile[] }>('/api/admin/customers').catch(() => ({ users: [] })),
+        canReadCustomers
+          ? apiRequest<{ users: PublicUserProfile[] }>('/api/admin/customers')
+          : Promise.resolve({ users: [] as PublicUserProfile[] }),
+        canReadAudit
+          ? apiRequest<{ auditLogs: AuditLogRecord[] }>('/api/admin/audit-logs')
+          : Promise.resolve({ auditLogs: [] as AuditLogRecord[] }),
       ]);
       setOverview(ov);
+      setFacilities(ov.facilities);
       setShipments(shpRes.shipments);
       setInvoices(invRes.invoices);
       setPickups(pkRes.pickups);
       setTickets(tktRes.tickets);
       setCustomers(custRes.users);
+      setAuditLogs(audRes.auditLogs);
       setRestrictedInput(ov.complianceRule.restrictedCountries.join(', '));
       setProhibitedInput(ov.complianceRule.prohibitedKeywords.join(', '));
 
-      if (['super_admin', 'operations_admin', 'finance_officer'].includes(user.role)) {
-        const aud = await apiRequest<{ auditLogs: AuditLogRecord[] }>('/api/admin/audit-logs');
-        setAuditLogs(aud.auditLogs);
-      }
-
-      if (['delivery_driver', 'collection_courier', 'operations_admin', 'super_admin'].includes(user.role)) {
+      if (['operations_admin', 'super_admin'].includes(user.role)) {
         const drvRes = await apiRequest<{
           deliveries: ShipmentRecord[];
           pickups: PickupRequestRecord[];
-        }>('/api/driver/assignments').catch(() => ({ deliveries: [], pickups: [] }));
+        }>('/api/driver/assignments');
         setDriverAssignments(drvRes);
       }
     } catch (err: unknown) {
@@ -516,6 +557,10 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
         method: 'POST',
         body: JSON.stringify({
           ...scanForm,
+          failedDeliveryReason:
+            scanForm.status === 'Delivery attempted'
+              ? scanForm.failedDeliveryReason || FAILED_DELIVERY_REASONS[0]
+              : scanForm.failedDeliveryReason,
           signatureDataUrl,
         }),
       });
@@ -525,6 +570,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
       setScanForm((prev) => ({
         ...prev,
         notes: '',
+        internalNotes: '',
         failedDeliveryReason: '',
         exceptionMessage: '',
         signedBy: '',
@@ -535,6 +581,51 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
       await loadAdminData();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Barcode scan rejected.');
+    }
+  };
+
+  const handleCreateManifest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBanner(null);
+    try {
+      const trackingNumbers = manifestForm.trackingNumbersText
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const res = await apiRequest<{ manifest: CargoManifestRecord }>('/api/admin/manifests', {
+        method: 'POST',
+        body: JSON.stringify({
+          transportMode: manifestForm.transportMode,
+          carrierPartner: manifestForm.carrierPartner,
+          vesselOrFlightRef: manifestForm.vesselOrFlightRef,
+          originFacilityCode: manifestForm.originFacilityCode,
+          destinationFacilityCode: manifestForm.destinationFacilityCode,
+          trackingNumbers,
+          notes: manifestForm.notes,
+        }),
+      });
+      setBanner(`Linehaul cargo manifest ${res.manifest.manifestCode} staged (${trackingNumbers.length} parcels).`);
+      setManifestForm((prev) => ({ ...prev, vesselOrFlightRef: '', trackingNumbersText: '', notes: '' }));
+      await loadAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to create cargo manifest.');
+    }
+  };
+
+  const handleOfflineSettlement = async (inv: InvoiceRecord, method: 'wire' | 'net30') => {
+    setError(null);
+    setBanner(null);
+    const reference = (offlineSettlementRef[inv.id] || '').trim() || `${method.toUpperCase()}-${inv.invoiceNumber}`;
+    try {
+      await apiRequest(`/api/admin/invoices/${inv.id}/settle-offline`, {
+        method: 'POST',
+        body: JSON.stringify({ method, reference }),
+      });
+      setBanner(`Invoice ${inv.invoiceNumber} settled via ${method.toUpperCase()} (${reference}).`);
+      await loadAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to settle invoice.');
     }
   };
 
@@ -1213,7 +1304,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
                       onChange={(e) => setScanForm({ ...scanForm, facilityCode: e.target.value })}
                       className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md bg-white"
                     >
-                      {(overview?.facilities || []).map((f) => (
+                      {(overview?.facilities || facilities).map((f) => (
                         <option key={f.code} value={f.code}>
                           {f.code} — {f.city} ({f.type})
                         </option>
@@ -1374,6 +1465,19 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
                     placeholder="Optional bay, cage, or customs note..."
                     value={scanForm.notes}
                     onChange={(e) => setScanForm({ ...scanForm, notes: e.target.value })}
+                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Internal Staff Notes (Hidden from public customer tracking)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Internal bay inspection, gate code, or customs desk note..."
+                    value={scanForm.internalNotes}
+                    onChange={(e) => setScanForm({ ...scanForm, internalNotes: e.target.value })}
                     className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
                   />
                 </div>
@@ -1910,6 +2014,140 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
                 </div>
               </div>
             )}
+
+            {/* Linehaul Cargo Manifests */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <form
+                onSubmit={handleCreateManifest}
+                className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 space-y-3"
+              >
+                <h3 className="text-base font-display font-bold text-[#0B1F3A]">
+                  Stage Linehaul Cargo Manifest
+                </h3>
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    value={manifestForm.transportMode}
+                    onChange={(e) =>
+                      setManifestForm({
+                        ...manifestForm,
+                        transportMode: e.target.value as CargoManifestRecord['transportMode'],
+                      })
+                    }
+                    className="h-10 px-3 text-sm border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="air_cargo">Air Cargo</option>
+                    <option value="ocean_freight">Ocean Freight</option>
+                    <option value="road_linehaul">Road Linehaul</option>
+                  </select>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Flight / Vessel Ref (e.g. LH8160)"
+                    value={manifestForm.vesselOrFlightRef}
+                    onChange={(e) =>
+                      setManifestForm({ ...manifestForm, vesselOrFlightRef: e.target.value })
+                    }
+                    className="h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
+                  />
+                </div>
+                <input
+                  type="text"
+                  required
+                  placeholder="Linehaul Partner (e.g. Lufthansa Cargo)"
+                  value={manifestForm.carrierPartner}
+                  onChange={(e) =>
+                    setManifestForm({ ...manifestForm, carrierPartner: e.target.value })
+                  }
+                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                />
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    value={manifestForm.originFacilityCode}
+                    onChange={(e) =>
+                      setManifestForm({ ...manifestForm, originFacilityCode: e.target.value })
+                    }
+                    className="h-10 px-3 text-sm font-mono border border-slate-300 rounded-md bg-white"
+                  >
+                    {overview.facilities.map((f) => (
+                      <option key={f.code} value={f.code}>
+                        {f.code}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={manifestForm.destinationFacilityCode}
+                    onChange={(e) =>
+                      setManifestForm({ ...manifestForm, destinationFacilityCode: e.target.value })
+                    }
+                    className="h-10 px-3 text-sm font-mono border border-slate-300 rounded-md bg-white"
+                  >
+                    {overview.facilities.map((f) => (
+                      <option key={f.code} value={f.code}>
+                        {f.code}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <textarea
+                  rows={2}
+                  placeholder="Tracking numbers (comma or space separated)"
+                  value={manifestForm.trackingNumbersText}
+                  onChange={(e) =>
+                    setManifestForm({ ...manifestForm, trackingNumbersText: e.target.value })
+                  }
+                  className="w-full p-2.5 text-xs font-mono border border-slate-300 rounded-md"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-sm font-semibold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded-md cursor-pointer"
+                >
+                  Create Cargo Manifest
+                </button>
+              </form>
+
+              <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 space-y-3">
+                <h3 className="text-base font-display font-bold text-[#0B1F3A]">
+                  Active Linehaul Cargo Manifests
+                </h3>
+                {(overview.cargoManifests || []).length === 0 ? (
+                  <p className="text-xs text-slate-500">No cargo manifests staged yet.</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 text-xs">
+                    {(overview.cargoManifests || []).map((mnf) => (
+                      <div key={mnf.id} className="py-3 flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-mono font-bold text-[#0B1F3A]">
+                            {mnf.manifestCode} · {mnf.vesselOrFlightRef} ({mnf.transportMode.replace('_', ' ')})
+                          </div>
+                          <div className="text-slate-600">
+                            {mnf.originFacilityCode} → {mnf.destinationFacilityCode} · {mnf.carrierPartner}
+                          </div>
+                          <div className="text-slate-500 font-mono">
+                            Parcels: {mnf.trackingNumbers.length}
+                          </div>
+                        </div>
+                        <select
+                          value={mnf.status}
+                          onChange={async (e) => {
+                            await apiRequest(`/api/admin/manifests/${mnf.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ status: e.target.value }),
+                            });
+                            await loadAdminData();
+                          }}
+                          className="h-8 px-2 border border-slate-300 rounded bg-white"
+                        >
+                          <option value="staged">staged</option>
+                          <option value="departed">departed</option>
+                          <option value="arrived">arrived</option>
+                          <option value="cleared">cleared</option>
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -1920,32 +2158,60 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
               <h2 className="text-base font-display font-bold text-[#0B1F3A]">Scheduled Collections</h2>
               <div className="divide-y divide-slate-100 text-xs">
                 {pickups.map((p) => (
-                  <div key={p.id} className="py-3 flex items-center justify-between gap-3">
+                  <div key={p.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <div className="font-mono font-semibold text-[#0B1F3A]">
                         {p.pickupCode} {p.trackingNumber ? `· ${p.trackingNumber}` : ''}
                       </div>
                       <div className="text-slate-700">{p.companyOrName}</div>
                       <div className="text-slate-600">{p.address}, {p.city} ({p.country})</div>
-                      <div className="text-slate-500">{p.pickupDate} · {p.timeWindow}</div>
+                      <div className="text-slate-500">
+                        {p.pickupDate} · {p.timeWindow}
+                        {p.assignedCourierName ? ` · Courier: ${p.assignedCourierName}` : ''}
+                      </div>
                     </div>
-                    <select
-                      value={p.status}
-                      onChange={async (e) => {
-                        await apiRequest(`/api/admin/pickups/${p.id}`, {
-                          method: 'PATCH',
-                          body: JSON.stringify({ status: e.target.value }),
-                        });
-                        await loadAdminData();
-                      }}
-                      className="h-8 px-2 border border-slate-300 rounded bg-white"
-                    >
-                      <option value="scheduled">scheduled</option>
-                      <option value="assigned">assigned</option>
-                      <option value="collected">collected</option>
-                      <option value="completed">completed</option>
-                      <option value="cancelled">cancelled</option>
-                    </select>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {['super_admin', 'operations_admin', 'warehouse_staff'].includes(user.role) &&
+                        overview?.couriers &&
+                        overview.couriers.length > 0 && (
+                          <select
+                            aria-label={`Assign courier for ${p.pickupCode}`}
+                            value={p.assignedCourierId || ''}
+                            onChange={async (e) => {
+                              await apiRequest(`/api/admin/pickups/${p.id}`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ assignedCourierId: e.target.value }),
+                              });
+                              await loadAdminData();
+                            }}
+                            className="h-8 px-2 border border-slate-300 rounded bg-white"
+                          >
+                            <option value="">Assign Courier...</option>
+                            {overview.couriers.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.fullName}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      <select
+                        value={p.status}
+                        onChange={async (e) => {
+                          await apiRequest(`/api/admin/pickups/${p.id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ status: e.target.value }),
+                          });
+                          await loadAdminData();
+                        }}
+                        className="h-8 px-2 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="scheduled">scheduled</option>
+                        <option value="assigned">assigned</option>
+                        <option value="collected">collected</option>
+                        <option value="completed">completed</option>
+                        <option value="cancelled">cancelled</option>
+                      </select>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2071,16 +2337,45 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
               <h2 className="text-base font-display font-bold text-[#0B1F3A]">Invoices & Settlements</h2>
               <div className="divide-y divide-slate-100 text-xs">
                 {invoices.map((inv) => (
-                  <div key={inv.id} className="py-2.5 flex items-center justify-between">
+                  <div key={inv.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <span className="font-mono font-semibold text-[#0B1F3A]">{inv.invoiceNumber}</span>
                       <span className="text-slate-500 ml-2">{inv.customerName} · {inv.trackingNumber}</span>
                     </div>
-                    <div className="flex items-center gap-4 font-mono tabular-nums">
+                    <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
                       <span className={inv.status === 'paid' ? 'text-emerald-700 font-semibold' : 'text-[#EA580C] font-semibold'}>
-                        {inv.status.toUpperCase()}
+                        {inv.status.toUpperCase()} ({inv.paymentMode})
                       </span>
-                      <span className="font-bold">${inv.amountUsd.toFixed(2)}</span>
+                      <span className="font-bold">
+                        {inv.currency || 'USD'} {inv.amountUsd.toFixed(2)}
+                      </span>
+                      {inv.status !== 'paid' && ['super_admin', 'finance_officer'].includes(user.role) && (
+                        <div className="flex items-center gap-1.5 font-sans">
+                          <input
+                            type="text"
+                            placeholder="Bank / Net-30 Ref"
+                            value={offlineSettlementRef[inv.id] || ''}
+                            onChange={(e) =>
+                              setOfflineSettlementRef((prev) => ({ ...prev, [inv.id]: e.target.value }))
+                            }
+                            className="h-7 w-32 px-2 text-xs font-mono border border-slate-300 rounded"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleOfflineSettlement(inv, 'wire')}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded cursor-pointer"
+                          >
+                            Settle Wire
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOfflineSettlement(inv, 'net30')}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-[#0B1F3A] border border-slate-300 hover:bg-slate-50 rounded cursor-pointer"
+                          >
+                            Net-30
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -2265,7 +2560,7 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {overview.integrations.map((intg) => {
                 const testResult = integrationTests[intg.id];
-                const supportsLiveTest = ['supabase', 'stripe', 'maps'].includes(intg.id);
+                const supportsLiveTest = ['supabase', 'stripe', 'maps', 'resend', 'twilio'].includes(intg.id);
                 return (
                   <div key={intg.id} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 flex flex-col justify-between">
                     <div className="space-y-3">

@@ -97,7 +97,12 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network/expiry errors during local cleanup
+    }
     setAuthToken(null);
     setUser(null);
     setPendingBooking(null);

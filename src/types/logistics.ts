@@ -16,7 +16,34 @@ export const SHIPMENT_STATUSES = [
   'Delivered',
 ] as const;
 
-export type ShipmentStatus = (typeof SHIPMENT_STATUSES)[number];
+export const EXTENDED_LIFECYCLE_STATUSES = [
+  'Order Created',
+  'Payment Confirmed',
+  'Pickup Scheduled',
+  'Courier Assigned',
+  'Pickup Completed',
+  'Arrived at Origin Facility',
+  'Processing at Origin Facility',
+  'Export Customs Cleared',
+  'Departed Origin Facility',
+  'Import Customs Cleared',
+  'Arrived at Destination Facility',
+  'Processing at Destination Facility',
+  'Pickup Failed',
+  'Customs Hold',
+  'Shipment Delayed',
+  'Shipment Damaged',
+  'Shipment Lost',
+  'Return to Sender',
+  'Cancelled',
+] as const;
+
+export const ALL_SHIPMENT_STATUSES = [
+  ...SHIPMENT_STATUSES,
+  ...EXTENDED_LIFECYCLE_STATUSES,
+] as const;
+
+export type ShipmentStatus = (typeof ALL_SHIPMENT_STATUSES)[number];
 
 export type UserRole =
   | 'super_admin'
@@ -59,6 +86,25 @@ export interface FacilityTransferRecord {
   performedByName: string;
   notes: string;
   timestamp: string;
+}
+
+export interface CargoManifestRecord {
+  id: string;
+  manifestCode: string;
+  transportMode: 'air_cargo' | 'ocean_freight' | 'road_linehaul';
+  carrierPartner: string;
+  vesselOrFlightRef: string;
+  originFacilityCode: string;
+  destinationFacilityCode: string;
+  departureAt: string;
+  estimatedArrivalAt: string;
+  trackingNumbers: string[];
+  status: 'staged' | 'departed' | 'arrived' | 'cleared';
+  createdById: string;
+  createdByName: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type ServiceMethodId =
@@ -146,11 +192,14 @@ export interface QuoteInput {
   methodId?: ServiceMethodId;
   packageCategory: PackageCategory;
   declaredValueUsd: number;
+  currency?: 'USD' | 'EUR' | 'GBP' | 'CAD';
   isBusinessAccount?: boolean;
   negotiatedDiscountPct?: number;
 }
 
 export interface QuoteOption {
+  quoteId?: string;
+  quoteExpiresAt?: string;
   methodId: ServiceMethodId;
   serviceName: string;
   transitEstimate: string;
@@ -159,14 +208,19 @@ export interface QuoteOption {
   actualWeightKg: number;
   dimensionalWeightKg: number;
   chargeableWeightKg: number;
+  currency: 'USD' | 'EUR' | 'GBP' | 'CAD';
   baseFreightUsd: number;
   fuelSurchargeUsd: number;
+  handlingFeeUsd: number;
   customsBrokerageUsd: number;
   insuranceUsd: number;
+  taxesUsd: number;
   businessDiscountUsd: number;
   totalUsd: number;
   corridorName: string;
-  isDemoRateEngine: boolean;
+  rateSource: 'ninecargo_tariff_table';
+  isEstimated: boolean;
+  isDemoRateEngine?: boolean;
   complianceAlerts: string[];
   blocked: boolean;
 }
@@ -183,6 +237,7 @@ export interface TrackingEvent {
   scanMethod?: 'Barcode Scan' | 'QR Scan' | 'Camera Scan' | 'System Event' | 'POD Signature' | 'Linehaul Milestone';
   timestamp: string;
   notes: string;
+  internalNotes?: string;
   handler: string;
   staffId?: string;
   operatorRole?: UserRole | 'system';
@@ -209,18 +264,23 @@ export interface DeliveryPreferences {
 
 export interface ShipmentRecord {
   id: string;
+  orderReference?: string;
   trackingNumber: string;
   barcodePayload: string;
   customerId: string;
   customerEmail: string;
   senderName: string;
   senderCompany?: string;
+  senderEmail?: string;
+  senderPostalCode?: string;
   senderCity: string;
   senderCountry: string;
   senderAddress: string;
   senderPhone: string;
   recipientName: string;
   recipientCompany?: string;
+  recipientEmail?: string;
+  recipientPostalCode?: string;
   recipientCity: string;
   recipientCountry: string;
   recipientAddress: string;
@@ -230,6 +290,8 @@ export interface ShipmentRecord {
   currentFacilityCode?: string;
   assignedDriverId?: string;
   assignedDriverName?: string;
+  collectionMethod?: 'pickup' | 'dropoff';
+  deliveryMethod?: 'door' | 'depot_pickup';
   serviceMethod: ServiceMethodId;
   serviceName: string;
   packageCategory: PackageCategory;
@@ -243,13 +305,21 @@ export interface ShipmentRecord {
   dimensionalWeightKg: number;
   chargeableWeightKg: number;
   declaredValueUsd: number;
+  currency?: string;
+  taxesUsd?: number;
+  handlingFeeUsd?: number;
   totalCostUsd: number;
   incoterms: 'DAP' | 'DDP' | 'EXW' | 'FOB' | 'CIF';
   status: ShipmentStatus;
+  paymentStatus?: 'unpaid' | 'pending' | 'paid' | 'failed' | 'refunded';
   exceptionMessage?: string;
   failedDeliveryReason?: string;
   currentLocation: string;
   estimatedDelivery: string;
+  quoteId?: string;
+  idempotencyKey?: string;
+  termsAcceptedAt?: string;
+  prohibitedGoodsConfirmed?: boolean;
   createdAt: string;
   updatedAt: string;
   events: TrackingEvent[];
@@ -278,17 +348,60 @@ export interface InvoiceRecord {
   customerName: string;
   customerEmail: string;
   amountUsd: number;
+  currency?: string;
   breakdown: {
     baseFreightUsd: number;
     fuelSurchargeUsd: number;
+    handlingFeeUsd?: number;
     customsBrokerageUsd: number;
     insuranceUsd: number;
+    taxesUsd?: number;
     discountUsd: number;
   };
-  status: 'unpaid' | 'paid' | 'void';
+  status: 'unpaid' | 'pending' | 'paid' | 'failed' | 'refunded' | 'void';
   paymentMode: string;
+  checkoutSessionId?: string;
+  paymentId?: string;
   issuedAt: string;
   paidAt?: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  invoiceId: string;
+  shipmentId: string;
+  customerId: string;
+  provider: 'stripe' | 'adyen' | 'mollie' | 'wire' | 'net30';
+  providerPaymentId?: string;
+  checkoutSessionId?: string;
+  amountUsd: number;
+  currency: string;
+  status: 'pending' | 'succeeded' | 'failed' | 'refunded' | 'cancelled';
+  idempotencyKey?: string;
+  failureReason?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  paidAt?: string;
+}
+
+export interface PaymentWebhookEventRecord {
+  eventId: string;
+  provider: string;
+  eventType: string;
+  status: 'processed' | 'ignored' | 'failed';
+  processedAt: string;
+}
+
+export interface PaymentAuditLogRecord {
+  id: string;
+  paymentId?: string;
+  invoiceId: string;
+  action: string;
+  provider: string;
+  amountUsd: number;
+  currency: string;
+  details: string;
+  timestamp: string;
 }
 
 export interface PickupRequestRecord {
@@ -305,6 +418,7 @@ export interface PickupRequestRecord {
   timeWindow: string;
   packageCount: number;
   totalWeightKg: number;
+  assignedCourierId?: string;
   assignedCourierName?: string;
   status: 'scheduled' | 'assigned' | 'collected' | 'completed' | 'cancelled';
   createdAt: string;
@@ -358,6 +472,20 @@ export interface NotificationRecord {
   createdAt: string;
 }
 
+export interface NotificationLogRecord {
+  id: string;
+  userId?: string;
+  recipient: string;
+  channel: 'email' | 'sms';
+  provider: string;
+  subject?: string;
+  status: 'sent' | 'failed' | 'not_configured';
+  attempts: number;
+  errorMessage?: string;
+  trackingNumber?: string;
+  createdAt: string;
+}
+
 export interface AuditLogRecord {
   id: string;
   actorId: string;
@@ -381,6 +509,7 @@ export interface PublicUserProfile {
   country?: string;
   assignedFacilityCode?: string;
   negotiatedDiscountPct: number;
+  emailVerified?: boolean;
   notificationPrefs: {
     email: boolean;
     sms: boolean;

@@ -29,7 +29,7 @@ import type {
   ShipmentRecord,
   SupportTicketRecord,
 } from '../types/logistics.ts';
-import { apiRequest } from '../lib/api.ts';
+import { apiRequest, generateIdempotencyKey } from '../lib/api.ts';
 import { generateShipmentPdf } from '../lib/pdfDocuments.ts';
 import { CourierLabelModal } from './CourierLabelModal.tsx';
 import { BarcodeGraphic } from './BarcodeGraphic.tsx';
@@ -116,19 +116,30 @@ export function CustomerPortal({
   const [multiTrackResults, setMultiTrackResults] = useState<BatchTrackItem[]>([]);
 
   // Create shipment state
+  const [bookingIdempotencyKey, setBookingIdempotencyKey] = useState(() => generateIdempotencyKey('shp'));
+  const [creatingShipment, setCreatingShipment] = useState(false);
+  const [payingInvoiceId, setPayingInvoiceId] = useState<string | null>(null);
+  const [bulkTermsAccepted, setBulkTermsAccepted] = useState(false);
   const [bookForm, setBookForm] = useState({
     senderName: user.fullName,
     senderCompany: user.companyName || '',
+    senderEmail: user.email,
     senderAddress: '',
     senderCity: prefilledBooking?.form.originCity || 'Frankfurt',
+    senderPostalCode: '',
     senderCountry: prefilledBooking?.form.originCountry || user.country || 'DE',
     senderPhone: user.phone || '+49 69 5550 1000',
     recipientName: '',
     recipientCompany: '',
+    recipientEmail: '',
     recipientAddress: '',
     recipientCity: prefilledBooking?.form.destinationCity || 'New York',
+    recipientPostalCode: '',
     recipientCountry: prefilledBooking?.form.destinationCountry || 'US',
     recipientPhone: '+1 212 555 0140',
+    collectionMethod: 'pickup' as 'pickup' | 'dropoff',
+    deliveryMethod: 'door' as 'door' | 'depot_pickup',
+    currency: (prefilledBooking?.form.currency || 'USD') as 'USD' | 'EUR' | 'GBP' | 'CAD',
     serviceMethod: (prefilledBooking?.quote.methodId || 'express_air') as ServiceMethodId,
     packageCategory: (prefilledBooking?.form.packageCategory ||
       'E-commerce Retail Goods') as PackageCategory,
@@ -144,6 +155,8 @@ export function CustomerPortal({
     schedulePickup: true,
     pickupDate: new Date(Date.now() + 86400_000).toISOString().slice(0, 10),
     pickupWindow: '09:00 – 13:00 Local',
+    prohibitedGoodsConfirmed: false,
+    termsAccepted: false,
   });
 
   const [csvText, setCsvText] = useState(
@@ -239,6 +252,7 @@ export function CustomerPortal({
           heightCm: bookForm.heightCm,
           packageCategory: bookForm.packageCategory,
           declaredValueUsd: bookForm.declaredValueUsd,
+          currency: bookForm.currency,
           isBusinessAccount: user.accountType === 'business',
         }),
       });
@@ -253,7 +267,7 @@ export function CustomerPortal({
       refreshBookingServiceComparison();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, bookForm.senderCountry, bookForm.recipientCountry, bookForm.weightKg, bookForm.declaredValueUsd]);
+  }, [tab, bookForm.senderCountry, bookForm.recipientCountry, bookForm.weightKg, bookForm.declaredValueUsd, bookForm.currency]);
 
   useEffect(() => {
     if (prefilledBooking) {
@@ -264,6 +278,7 @@ export function CustomerPortal({
         senderCountry: prefilledBooking.form.originCountry,
         recipientCity: prefilledBooking.form.destinationCity,
         recipientCountry: prefilledBooking.form.destinationCountry,
+        currency: prefilledBooking.form.currency || prev.currency,
         serviceMethod: prefilledBooking.quote.methodId,
         packageCategory: prefilledBooking.form.packageCategory,
         weightKg: prefilledBooking.form.weightKg,
@@ -279,12 +294,28 @@ export function CustomerPortal({
     e.preventDefault();
     setError(null);
     setBanner(null);
+    if (!bookForm.prohibitedGoodsConfirmed || !bookForm.termsAccepted) {
+      setError('Confirm prohibited-goods compliance and accept the NINECARGO carriage terms before booking.');
+      return;
+    }
+    setCreatingShipment(true);
     try {
-      const res = await apiRequest<{ shipment: ShipmentRecord }>('/api/shipments', {
+      const res = await apiRequest<{ shipment: ShipmentRecord; idempotentReplay?: boolean }>('/api/shipments', {
         method: 'POST',
-        body: JSON.stringify(bookForm),
+        headers: {
+          'Idempotency-Key': bookingIdempotencyKey,
+        },
+        body: JSON.stringify({
+          ...bookForm,
+          schedulePickup: bookForm.collectionMethod === 'pickup' && bookForm.schedulePickup,
+        }),
       });
-      setBanner(`Shipment created! Tracking & Barcode Label Ready: ${res.shipment.trackingNumber}`);
+      setBanner(
+        res.idempotentReplay
+          ? `Returned existing shipment for this booking request: ${res.shipment.trackingNumber}`
+          : `Shipment created! Tracking & Barcode Label Ready: ${res.shipment.trackingNumber}`
+      );
+      setBookingIdempotencyKey(generateIdempotencyKey('shp'));
       onClearPrefill();
       await loadAll();
       setSelectedShipment(res.shipment);
@@ -292,6 +323,8 @@ export function CustomerPortal({
       setTab('shipments');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create shipment.');
+    } finally {
+      setCreatingShipment(false);
     }
   };
 
@@ -314,6 +347,10 @@ export function CustomerPortal({
         senderCity: bookForm.senderCity,
         senderCountry: bookForm.senderCountry,
         senderAddress: bookForm.senderAddress || `${bookForm.senderCity} Commercial Dispatch`,
+        senderEmail: bookForm.senderEmail || user.email,
+        senderPhone: bookForm.senderPhone || user.phone || '+49 69 5550 1000',
+        recipientPhone: bookForm.recipientPhone || '+1 212 555 0140',
+        currency: bookForm.currency,
       };
       headers.forEach((h, i) => {
         obj[h] = cols[i];
@@ -321,12 +358,17 @@ export function CustomerPortal({
       return obj;
     });
 
+    if (!bulkTermsAccepted) {
+      setError('Confirm carriage terms and prohibited goods compliance before importing CSV parcels.');
+      return;
+    }
+
     try {
       const res = await apiRequest<{ created: ShipmentRecord[]; errors: Array<{ rowIndex: number; error: string }> }>(
         '/api/shipments/bulk',
         {
           method: 'POST',
-          body: JSON.stringify({ rows }),
+          body: JSON.stringify({ rows, termsAccepted: bulkTermsAccepted }),
         }
       );
       setBanner(
@@ -361,12 +403,27 @@ export function CustomerPortal({
 
   const handlePayInvoice = async (invId: string) => {
     setError(null);
+    setBanner(null);
+    setPayingInvoiceId(invId);
     try {
-      await apiRequest(`/api/invoices/${invId}/pay`, { method: 'POST' });
-      setBanner('Demo payment confirmed and receipt generated.');
-      await loadAll();
+      const res = await apiRequest<{ checkoutUrl?: string; sessionId?: string }>('/api/payments/checkout', {
+        method: 'POST',
+        headers: {
+          'Idempotency-Key': generateIdempotencyKey('pay'),
+        },
+        body: JSON.stringify({ invoiceId: invId }),
+      });
+      if (res.checkoutUrl) {
+        setBanner('Verified checkout session initialized. Redirecting to payment provider...');
+        window.location.assign(res.checkoutUrl);
+      } else {
+        setBanner(`Checkout session ${res.sessionId || ''} initialized. Awaiting provider webhook confirmation.`);
+        await loadAll();
+      }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Payment failed.');
+      setError(err instanceof Error ? err.message : 'Unable to start payment checkout.');
+    } finally {
+      setPayingInvoiceId(null);
     }
   };
 
@@ -746,13 +803,23 @@ export function CustomerPortal({
                     onChange={(e) => setBookForm({ ...bookForm, senderName: e.target.value })}
                     className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
                   />
-                  <input
-                    type="text"
-                    placeholder="Company (Optional)"
-                    value={bookForm.senderCompany}
-                    onChange={(e) => setBookForm({ ...bookForm, senderCompany: e.target.value })}
-                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
-                  />
+                  <div className="grid grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      placeholder="Company (Optional)"
+                      value={bookForm.senderCompany}
+                      onChange={(e) => setBookForm({ ...bookForm, senderCompany: e.target.value })}
+                      className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="email"
+                      required
+                      placeholder="Sender Email"
+                      value={bookForm.senderEmail}
+                      onChange={(e) => setBookForm({ ...bookForm, senderEmail: e.target.value })}
+                      className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                  </div>
                   <input
                     type="text"
                     required
@@ -761,7 +828,7 @@ export function CustomerPortal({
                     onChange={(e) => setBookForm({ ...bookForm, senderAddress: e.target.value })}
                     className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
                   />
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-3">
                     <input
                       type="text"
                       required
@@ -769,6 +836,13 @@ export function CustomerPortal({
                       value={bookForm.senderCity}
                       onChange={(e) => setBookForm({ ...bookForm, senderCity: e.target.value })}
                       className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Postal / ZIP"
+                      value={bookForm.senderPostalCode}
+                      onChange={(e) => setBookForm({ ...bookForm, senderPostalCode: e.target.value })}
+                      className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
                     />
                     <select
                       value={bookForm.senderCountry}
@@ -782,6 +856,14 @@ export function CustomerPortal({
                       ))}
                     </select>
                   </div>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="Sender Phone (+49 69 5550 1000)"
+                    value={bookForm.senderPhone}
+                    onChange={(e) => setBookForm({ ...bookForm, senderPhone: e.target.value })}
+                    className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
+                  />
                 </div>
 
                 <div className="space-y-3">
@@ -794,13 +876,22 @@ export function CustomerPortal({
                     onChange={(e) => setBookForm({ ...bookForm, recipientName: e.target.value })}
                     className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
                   />
-                  <input
-                    type="text"
-                    placeholder="Recipient Company (Optional)"
-                    value={bookForm.recipientCompany}
-                    onChange={(e) => setBookForm({ ...bookForm, recipientCompany: e.target.value })}
-                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
-                  />
+                  <div className="grid grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      placeholder="Recipient Company (Optional)"
+                      value={bookForm.recipientCompany}
+                      onChange={(e) => setBookForm({ ...bookForm, recipientCompany: e.target.value })}
+                      className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="email"
+                      placeholder="Recipient Email (Notifications)"
+                      value={bookForm.recipientEmail}
+                      onChange={(e) => setBookForm({ ...bookForm, recipientEmail: e.target.value })}
+                      className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                  </div>
                   <input
                     type="text"
                     required
@@ -809,7 +900,7 @@ export function CustomerPortal({
                     onChange={(e) => setBookForm({ ...bookForm, recipientAddress: e.target.value })}
                     className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
                   />
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-3">
                     <input
                       type="text"
                       required
@@ -817,6 +908,13 @@ export function CustomerPortal({
                       value={bookForm.recipientCity}
                       onChange={(e) => setBookForm({ ...bookForm, recipientCity: e.target.value })}
                       className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Postal / ZIP"
+                      value={bookForm.recipientPostalCode}
+                      onChange={(e) => setBookForm({ ...bookForm, recipientPostalCode: e.target.value })}
+                      className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
                     />
                     <select
                       value={bookForm.recipientCountry}
@@ -830,6 +928,63 @@ export function CustomerPortal({
                       ))}
                     </select>
                   </div>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="Recipient Phone (+1 212 555 0140)"
+                    value={bookForm.recipientPhone}
+                    onChange={(e) => setBookForm({ ...bookForm, recipientPhone: e.target.value })}
+                    className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
+                  />
+                </div>
+              </div>
+
+              {/* Collection, Delivery & Billing Currency */}
+              <div className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Origin Handling</label>
+                  <select
+                    value={bookForm.collectionMethod}
+                    onChange={(e) =>
+                      setBookForm({
+                        ...bookForm,
+                        collectionMethod: e.target.value as 'pickup' | 'dropoff',
+                        schedulePickup: e.target.value === 'pickup',
+                      })
+                    }
+                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="pickup">Courier Collection (Pickup)</option>
+                    <option value="dropoff">NINECARGO Facility Drop-off</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Destination Delivery</label>
+                  <select
+                    value={bookForm.deliveryMethod}
+                    onChange={(e) =>
+                      setBookForm({ ...bookForm, deliveryMethod: e.target.value as 'door' | 'depot_pickup' })
+                    }
+                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="door">Door Delivery</option>
+                    <option value="depot_pickup">Destination Depot Pickup</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Billing Currency</label>
+                  <select
+                    value={bookForm.currency}
+                    onChange={(e) =>
+                      setBookForm({ ...bookForm, currency: e.target.value as 'USD' | 'EUR' | 'GBP' | 'CAD' })
+                    }
+                    className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="USD">USD ($)</option>
+                    <option value="EUR">EUR (€)</option>
+                    <option value="GBP">GBP (£)</option>
+                    <option value="CAD">CAD ($)</option>
+                  </select>
                 </div>
               </div>
 
@@ -893,7 +1048,7 @@ export function CustomerPortal({
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Value ($)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Value (USD)</label>
                   <input
                     type="number"
                     min="1"
@@ -941,11 +1096,13 @@ export function CustomerPortal({
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-bold text-[#0B1F3A]">{sq.serviceName}</span>
                             <span className="font-mono text-sm font-bold text-[#EA580C] tabular-nums">
-                              ${sq.totalUsd.toFixed(2)}
+                              {sq.currency} {sq.totalUsd.toFixed(2)}
                             </span>
                           </div>
                           <div className="text-[11px] text-slate-600 mt-1">
                             {sq.transitEstimate} · Chg {sq.chargeableWeightKg} kg
+                            {sq.handlingFeeUsd > 0 ? ` · Handling ${sq.handlingFeeUsd.toFixed(2)}` : ''}
+                            {sq.taxesUsd > 0 ? ` · Est. Tax ${sq.taxesUsd.toFixed(2)}` : ''}
                           </div>
                         </button>
                       );
@@ -954,23 +1111,54 @@ export function CustomerPortal({
                 </div>
               )}
 
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-slate-100">
-                <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+              <div className="space-y-2.5 pt-3 border-t border-slate-100">
+                {bookForm.collectionMethod === 'pickup' && (
+                  <label className="flex items-center gap-2 text-xs sm:text-sm text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={bookForm.schedulePickup}
+                      onChange={(e) => setBookForm({ ...bookForm, schedulePickup: e.target.checked })}
+                      className="w-4 h-4 rounded"
+                    />
+                    <span>Schedule courier pickup automatically at origin address</span>
+                  </label>
+                )}
+                <label className="flex items-center gap-2 text-xs sm:text-sm text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={bookForm.schedulePickup}
-                    onChange={(e) => setBookForm({ ...bookForm, schedulePickup: e.target.checked })}
+                    required
+                    checked={bookForm.prohibitedGoodsConfirmed}
+                    onChange={(e) =>
+                      setBookForm({ ...bookForm, prohibitedGoodsConfirmed: e.target.checked })
+                    }
                     className="w-4 h-4 rounded"
                   />
-                  <span>Schedule courier pickup automatically at origin address</span>
+                  <span>
+                    I confirm this shipment contains no prohibited, restricted, or undeclared hazardous goods.
+                  </span>
                 </label>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <label className="flex items-center gap-2 text-xs sm:text-sm text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      required
+                      checked={bookForm.termsAccepted}
+                      onChange={(e) => setBookForm({ ...bookForm, termsAccepted: e.target.checked })}
+                      className="w-4 h-4 rounded"
+                    />
+                    <span>
+                      I accept the NINECARGO International Carriage Terms and customs brokerage policy.
+                    </span>
+                  </label>
 
-                <button
-                  type="submit"
-                  className="h-11 px-6 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md cursor-pointer"
-                >
-                  Book Parcel & Print Label
-                </button>
+                  <button
+                    type="submit"
+                    disabled={creatingShipment}
+                    className="h-11 px-6 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    {creatingShipment ? 'Creating Shipment...' : 'Book Parcel & Print Label'}
+                  </button>
+                </div>
               </div>
             </form>
 
@@ -988,6 +1176,15 @@ export function CustomerPortal({
                 onChange={(e) => setCsvText(e.target.value)}
                 className="w-full p-3 text-xs font-mono border border-slate-300 rounded-md bg-slate-50"
               />
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bulkTermsAccepted}
+                  onChange={(e) => setBulkTermsAccepted(e.target.checked)}
+                  className="w-4 h-4 rounded"
+                />
+                <span>Confirm carriage terms & prohibited goods declaration for all CSV manifest rows</span>
+              </label>
               <button
                 type="submit"
                 className="px-4 py-2 text-sm font-semibold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded-md cursor-pointer"
@@ -1236,22 +1433,32 @@ export function CustomerPortal({
                       <td className="py-3 px-4 text-xs font-semibold">
                         {inv.status === 'paid' ? (
                           <span className="text-emerald-700">Paid ({inv.paymentMode})</span>
+                        ) : inv.status === 'pending' ? (
+                          <span className="text-[#1D4ED8]">Pending ({inv.paymentMode})</span>
+                        ) : inv.status === 'failed' ? (
+                          <span className="text-red-700">Failed ({inv.paymentMode})</span>
+                        ) : inv.status === 'refunded' ? (
+                          <span className="text-slate-600">Refunded</span>
                         ) : (
                           <span className="text-[#EA580C]">Unpaid</span>
                         )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                        ${inv.amountUsd.toFixed(2)}
+                        {inv.currency || 'USD'} {inv.amountUsd.toFixed(2)}
                       </td>
                       <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                        {inv.status === 'unpaid' && (
+                        {(inv.status === 'unpaid' || inv.status === 'failed') && (
                           <button
                             type="button"
+                            disabled={payingInvoiceId === inv.id}
                             onClick={() => handlePayInvoice(inv.id)}
-                            className="px-3 py-1.5 text-xs font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded cursor-pointer"
+                            className="px-3 py-1.5 text-xs font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded cursor-pointer disabled:opacity-60"
                           >
-                            Pay Shipment (Demo)
+                            {payingInvoiceId === inv.id ? 'Starting Checkout...' : 'Pay Online'}
                           </button>
+                        )}
+                        {inv.status === 'pending' && (
+                          <span className="text-[11px] font-mono text-slate-500">Awaiting Confirmation</span>
                         )}
                         {shp && (
                           <button

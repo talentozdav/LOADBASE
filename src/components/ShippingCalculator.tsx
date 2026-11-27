@@ -27,6 +27,7 @@ export interface CalculatorFormState {
   methodId: ServiceMethodId | '';
   packageCategory: PackageCategory;
   declaredValueUsd: number;
+  currency: 'USD' | 'EUR' | 'GBP' | 'CAD';
   isBusinessAccount: boolean;
 }
 
@@ -47,6 +48,7 @@ export function ShippingCalculator({
     methodId: '',
     packageCategory: 'E-commerce Retail Goods',
     declaredValueUsd: 1200,
+    currency: 'USD',
     isBusinessAccount: false,
   });
 
@@ -298,25 +300,45 @@ export function ShippingCalculator({
               </div>
             </div>
 
-            <div>
-              <label htmlFor="calc-cat" className="block text-xs font-medium text-slate-700 mb-1">
-                Package Contents / Category
-              </label>
-              <select
-                id="calc-cat"
-                value={form.packageCategory}
-                onChange={(e) => setForm({ ...form, packageCategory: e.target.value as PackageCategory })}
-                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-md"
-              >
-                <option value="Documents & Parcels">Documents & Parcels</option>
-                <option value="E-commerce Retail Goods">E-commerce Retail Goods</option>
-                <option value="Industrial Machinery & Parts">Industrial Machinery & Parts</option>
-                <option value="Electronics (Non-Hazmat)">Electronics (Non-Hazmat)</option>
-                <option value="Apparel & Textiles">Apparel & Textiles</option>
-                <option value="Medical & Laboratory Supplies">Medical & Laboratory Supplies</option>
-                <option value="Commercial Bulk Pallets">Commercial Bulk Pallets</option>
-                <option value="Restricted / Hazmat Review">Restricted / Hazmat Review</option>
-              </select>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="calc-cat" className="block text-xs font-medium text-slate-700 mb-1">
+                  Package Contents / Category
+                </label>
+                <select
+                  id="calc-cat"
+                  value={form.packageCategory}
+                  onChange={(e) => setForm({ ...form, packageCategory: e.target.value as PackageCategory })}
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-md"
+                >
+                  <option value="Documents & Parcels">Documents & Parcels</option>
+                  <option value="E-commerce Retail Goods">E-commerce Retail Goods</option>
+                  <option value="Industrial Machinery & Parts">Industrial Machinery & Parts</option>
+                  <option value="Electronics (Non-Hazmat)">Electronics (Non-Hazmat)</option>
+                  <option value="Apparel & Textiles">Apparel & Textiles</option>
+                  <option value="Medical & Laboratory Supplies">Medical & Laboratory Supplies</option>
+                  <option value="Commercial Bulk Pallets">Commercial Bulk Pallets</option>
+                  <option value="Restricted / Hazmat Review">Restricted / Hazmat Review</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="calc-curr" className="block text-xs font-medium text-slate-700 mb-1">
+                  Currency
+                </label>
+                <select
+                  id="calc-curr"
+                  value={form.currency}
+                  onChange={(e) =>
+                    setForm({ ...form, currency: e.target.value as CalculatorFormState['currency'] })
+                  }
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-md"
+                >
+                  <option value="USD">USD ($)</option>
+                  <option value="EUR">EUR (€)</option>
+                  <option value="GBP">GBP (£)</option>
+                  <option value="CAD">CAD ($)</option>
+                </select>
+              </div>
             </div>
 
             <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
@@ -377,33 +399,44 @@ export function ShippingCalculator({
 
                   <div className="sm:text-right shrink-0">
                     <div className="text-2xl font-display font-bold text-[#0B1F3A] font-mono tabular-nums">
-                      ${q.totalUsd.toFixed(2)}
+                      {q.currency} {q.totalUsd.toFixed(2)}
                     </div>
-                    <div className="text-xs text-slate-500">USD Estimated Total</div>
+                    <div className="text-xs text-slate-500">
+                      {q.quoteId ? `${q.quoteId} · ` : ''}Estimated Total (24h lock)
+                    </div>
                   </div>
                 </div>
 
                 {/* Fee Breakdown Strip */}
-                <div className="mt-4 pt-3 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs tabular-nums">
+                <div className="mt-4 pt-3 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs tabular-nums">
                   <div>
                     <span className="text-slate-500 block">Base Freight</span>
-                    <span className="font-mono font-medium text-slate-900">${q.baseFreightUsd.toFixed(2)}</span>
+                    <span className="font-mono font-medium text-slate-900">{q.baseFreightUsd.toFixed(2)}</span>
                   </div>
                   <div>
                     <span className="text-slate-500 block">Fuel Surcharge</span>
-                    <span className="font-mono font-medium text-slate-900">${q.fuelSurchargeUsd.toFixed(2)}</span>
+                    <span className="font-mono font-medium text-slate-900">{q.fuelSurchargeUsd.toFixed(2)}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Handling</span>
+                    <span className="font-mono font-medium text-slate-900">{(q.handlingFeeUsd ?? 0).toFixed(2)}</span>
                   </div>
                   <div>
                     <span className="text-slate-500 block">Customs Filing</span>
-                    <span className="font-mono font-medium text-slate-900">${q.customsBrokerageUsd.toFixed(2)}</span>
+                    <span className="font-mono font-medium text-slate-900">{q.customsBrokerageUsd.toFixed(2)}</span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block">Cargo Insurance</span>
-                    <span className="font-mono font-medium text-slate-900">${q.insuranceUsd.toFixed(2)}</span>
+                    <span className="text-slate-500 block">Est. Duties/Tax</span>
+                    <span className="font-mono font-medium text-slate-900">{(q.taxesUsd ?? 0).toFixed(2)}</span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block">Biz Discount</span>
-                    <span className="font-mono font-medium text-emerald-700">-${q.businessDiscountUsd.toFixed(2)}</span>
+                    <span className="text-slate-500 block">Insurance / Disc.</span>
+                    <span className="font-mono font-medium text-slate-900">
+                      {q.insuranceUsd.toFixed(2)}{' '}
+                      {q.businessDiscountUsd > 0 && (
+                        <span className="text-emerald-700">(-{q.businessDiscountUsd.toFixed(2)})</span>
+                      )}
+                    </span>
                   </div>
                 </div>
 

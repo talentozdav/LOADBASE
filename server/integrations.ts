@@ -48,7 +48,7 @@ export async function testServerIntegration(id: string): Promise<IntegrationTest
         ok: resp.ok,
         status: resp.ok ? 'connected' : 'error',
         message: resp.ok
-          ? `Stripe API authenticated cleanly (HTTP ${resp.status}).`
+          ? `Stripe API authenticated cleanly (HTTP ${resp.status}). Webhook secret ${process.env.STRIPE_WEBHOOK_SECRET?.trim() ? 'configured' : 'missing'}.`
           : `Stripe API returned HTTP ${resp.status}: ${String((json.error as Record<string, unknown> | undefined)?.message || 'Verification failed')}`,
         latencyMs: Date.now() - start,
       };
@@ -100,11 +100,79 @@ export async function testServerIntegration(id: string): Promise<IntegrationTest
     }
   }
 
+  if (id === 'resend') {
+    const key = process.env.RESEND_API_KEY?.trim();
+    if (!key) {
+      return {
+        id,
+        ok: false,
+        status: 'not_configured',
+        message: 'RESEND_API_KEY is not configured on the server.',
+        latencyMs: Date.now() - start,
+      };
+    }
+    try {
+      const resp = await fetch('https://api.resend.com/domains', {
+        headers: { Authorization: `Bearer ${key}` },
+      });
+      return {
+        id,
+        ok: resp.ok,
+        status: resp.ok ? 'connected' : 'error',
+        message: resp.ok ? 'Resend transactional email API authenticated.' : `Resend returned HTTP ${resp.status}`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: unknown) {
+      return {
+        id,
+        ok: false,
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Resend verification request failed.',
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
+  if (id === 'twilio') {
+    const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
+    const token = process.env.TWILIO_AUTH_TOKEN?.trim();
+    if (!sid || !token) {
+      return {
+        id,
+        ok: false,
+        status: 'not_configured',
+        message: 'TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN are not configured on the server.',
+        latencyMs: Date.now() - start,
+      };
+    }
+    try {
+      const basic = Buffer.from(`${sid}:${token}`).toString('base64');
+      const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}.json`, {
+        headers: { Authorization: `Basic ${basic}` },
+      });
+      return {
+        id,
+        ok: resp.ok,
+        status: resp.ok ? 'connected' : 'error',
+        message: resp.ok ? 'Twilio SMS account verified.' : `Twilio returned HTTP ${resp.status}`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: unknown) {
+      return {
+        id,
+        ok: false,
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Twilio verification request failed.',
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
   return {
     id,
     ok: false,
     status: 'not_configured',
-    message: `No live probe implemented yet for integration "${id}". Set required environment variables first.`,
+    message: `No live probe configured for integration "${id}". Set required environment variables first.`,
     latencyMs: Date.now() - start,
   };
 }

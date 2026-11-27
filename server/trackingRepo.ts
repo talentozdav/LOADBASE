@@ -1,15 +1,18 @@
 import crypto from 'node:crypto';
 import {
-  SHIPMENT_STATUSES,
+  ALL_SHIPMENT_STATUSES,
+  type CargoManifestRecord,
   type DriverGpsSnapshot,
   type FacilityRecord,
   type FacilityTransferRecord,
+  type PickupRequestRecord,
   type ShipmentRecord,
   type ShipmentStatus,
   type TrackingEvent,
   type UserRole,
 } from '../src/types/logistics.ts';
 import { getCountry } from './rateEngine.ts';
+import { canTransitionStatus } from './security.ts';
 import { getSupabaseAdminClient } from './supabase.ts';
 import { store } from './store.ts';
 
@@ -25,7 +28,6 @@ export function sanitizePublicTrackingRecord(
   shipment: ShipmentRecord,
   dataSource: TrackingDataSource
 ) {
-  // Privacy guard: only expose coarse neighborhood GPS (~1.1 km precision) when driver explicitly consented and parcel is not yet delivered
   const publicGps =
     shipment.driverGps &&
     shipment.driverGps.consentGranted &&
@@ -40,13 +42,20 @@ export function sanitizePublicTrackingRecord(
         }
       : undefined;
 
+  // Strip internal-only operational notes from public customer tracking responses
+  const publicEvents: TrackingEvent[] = [...shipment.events]
+    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+    .map(({ internalNotes: _internalOnly, ...ev }) => ev);
+
   return {
     id: shipment.id,
+    orderReference: shipment.orderReference,
     trackingNumber: shipment.trackingNumber,
     barcodePayload: shipment.barcodePayload,
     serviceName: shipment.serviceName,
     serviceMethod: shipment.serviceMethod,
     status: shipment.status,
+    paymentStatus: shipment.paymentStatus,
     exceptionMessage: shipment.exceptionMessage,
     failedDeliveryReason: shipment.failedDeliveryReason,
     currentLocation: shipment.currentLocation,
@@ -79,9 +88,7 @@ export function sanitizePublicTrackingRecord(
     dataSource,
     driverGps: publicGps,
     proofOfDelivery: shipment.proofOfDelivery,
-    events: [...shipment.events].sort(
-      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-    ),
+    events: publicEvents,
     updatedAt: shipment.updatedAt,
   };
 }
@@ -102,6 +109,7 @@ function mapSupabaseShipmentRow(
     scanMethod: (ev.scan_method as TrackingEvent['scanMethod']) || 'Barcode Scan',
     timestamp: String(ev.occurred_at),
     notes: String(ev.notes),
+    internalNotes: ev.internal_notes ? String(ev.internal_notes) : undefined,
     handler: String(ev.handler),
     staffId: ev.staff_id ? String(ev.staff_id) : undefined,
     operatorRole: (ev.operator_role as TrackingEvent['operatorRole']) || 'warehouse_staff',
@@ -111,18 +119,23 @@ function mapSupabaseShipmentRow(
 
   return {
     id: String(row.id),
+    orderReference: row.order_reference ? String(row.order_reference) : undefined,
     trackingNumber: String(row.tracking_number),
     barcodePayload: String(row.barcode_payload),
     customerId: String(row.customer_id),
     customerEmail: String(row.customer_email),
     senderName: String(row.sender_name),
     senderCompany: row.sender_company ? String(row.sender_company) : undefined,
+    senderEmail: row.sender_email ? String(row.sender_email) : undefined,
+    senderPostalCode: row.sender_postal_code ? String(row.sender_postal_code) : undefined,
     senderCity: String(row.sender_city),
     senderCountry: String(row.sender_country),
     senderAddress: String(row.sender_address),
     senderPhone: String(row.sender_phone),
     recipientName: String(row.recipient_name),
     recipientCompany: row.recipient_company ? String(row.recipient_company) : undefined,
+    recipientEmail: row.recipient_email ? String(row.recipient_email) : undefined,
+    recipientPostalCode: row.recipient_postal_code ? String(row.recipient_postal_code) : undefined,
     recipientCity: String(row.recipient_city),
     recipientCountry: String(row.recipient_country),
     recipientAddress: String(row.recipient_address),
@@ -132,6 +145,8 @@ function mapSupabaseShipmentRow(
     currentFacilityCode: row.current_facility_code ? String(row.current_facility_code) : undefined,
     assignedDriverId: row.assigned_driver_id ? String(row.assigned_driver_id) : undefined,
     assignedDriverName: row.assigned_driver_name ? String(row.assigned_driver_name) : undefined,
+    collectionMethod: (row.collection_method as ShipmentRecord['collectionMethod']) || undefined,
+    deliveryMethod: (row.delivery_method as ShipmentRecord['deliveryMethod']) || undefined,
     serviceMethod: row.service_method as ShipmentRecord['serviceMethod'],
     serviceName: String(row.service_name),
     packageCategory: row.package_category as ShipmentRecord['packageCategory'],
@@ -145,13 +160,24 @@ function mapSupabaseShipmentRow(
     dimensionalWeightKg: Number(row.dimensional_weight_kg),
     chargeableWeightKg: Number(row.chargeable_weight_kg),
     declaredValueUsd: Number(row.declared_value_usd),
+    currency: row.currency ? String(row.currency) : 'USD',
+    taxesUsd: row.taxes_usd !== undefined && row.taxes_usd !== null ? Number(row.taxes_usd) : undefined,
+    handlingFeeUsd:
+      row.handling_fee_usd !== undefined && row.handling_fee_usd !== null
+        ? Number(row.handling_fee_usd)
+        : undefined,
     totalCostUsd: Number(row.total_cost_usd),
     incoterms: row.incoterms as ShipmentRecord['incoterms'],
     status: row.status as ShipmentStatus,
+    paymentStatus: (row.payment_status as ShipmentRecord['paymentStatus']) || 'unpaid',
     exceptionMessage: row.exception_message ? String(row.exception_message) : undefined,
     failedDeliveryReason: row.failed_delivery_reason ? String(row.failed_delivery_reason) : undefined,
     currentLocation: String(row.current_location),
     estimatedDelivery: String(row.estimated_delivery),
+    quoteId: row.quote_id ? String(row.quote_id) : undefined,
+    idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : undefined,
+    termsAcceptedAt: row.terms_accepted_at ? String(row.terms_accepted_at) : undefined,
+    prohibitedGoodsConfirmed: Boolean(row.prohibited_goods_confirmed),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     invoiceId: row.invoice_id ? String(row.invoice_id) : String(row.id),
@@ -181,35 +207,38 @@ export async function findShipmentByTrackingOrPayload(rawCode: string): Promise<
 
   const client = getSupabaseAdminClient();
   if (client) {
-    try {
-      const { data: row, error } = await client
-        .from('shipments')
-        .select('*')
-        .eq('tracking_number', lookupTracking)
-        .maybeSingle();
+    const { data: row, error } = await client
+      .from('shipments')
+      .select('*')
+      .eq('tracking_number', lookupTracking)
+      .maybeSingle();
 
-      if (!error && row) {
-        const { data: evRows } = await client
-          .from('tracking_events')
-          .select('*')
-          .eq('shipment_id', row.id)
-          .order('occurred_at', { ascending: true });
-
-        return {
-          shipment: mapSupabaseShipmentRow(row, evRows || []),
-          dataSource: 'supabase_postgresql',
-        };
-      }
-      if (!error && !row) {
-        const local = store.getState().shipments.find((s) => s.trackingNumber.toUpperCase() === lookupTracking);
-        if (local) {
-          return { shipment: { ...local, dataSource: 'local_demo_store' }, dataSource: 'local_demo_store' };
-        }
-        return { shipment: null, dataSource: 'supabase_postgresql' };
-      }
-    } catch {
-      // Fall through cleanly if schema isn't migrated yet
+    if (error) {
+      throw new Error(`Supabase tracking query failed: ${error.message}`);
     }
+
+    if (row) {
+      const { data: evRows, error: evErr } = await client
+        .from('tracking_events')
+        .select('*')
+        .eq('shipment_id', row.id)
+        .order('occurred_at', { ascending: true });
+
+      if (evErr) {
+        throw new Error(`Supabase tracking events query failed: ${evErr.message}`);
+      }
+
+      return {
+        shipment: mapSupabaseShipmentRow(row, evRows || []),
+        dataSource: 'supabase_postgresql',
+      };
+    }
+
+    const local = store.getState().shipments.find((s) => s.trackingNumber.toUpperCase() === lookupTracking);
+    if (local && local.isDemoShipment && process.env.NODE_ENV !== 'production') {
+      return { shipment: { ...local, dataSource: 'local_demo_store' }, dataSource: 'local_demo_store' };
+    }
+    return { shipment: null, dataSource: 'supabase_postgresql' };
   }
 
   const local = store.getState().shipments.find(
@@ -227,26 +256,22 @@ export async function listFacilitiesFromRepo(): Promise<{
 }> {
   const client = getSupabaseAdminClient();
   if (client) {
-    try {
-      const { data, error } = await client.from('facilities').select('*').order('code', { ascending: true });
-      if (!error && Array.isArray(data) && data.length > 0) {
-        return {
-          facilities: data.map((f) => ({
-            id: String(f.id),
-            code: String(f.code),
-            name: String(f.name),
-            type: f.type as FacilityRecord['type'],
-            city: String(f.city),
-            country: String(f.country),
-            address: String(f.address),
-            operatingHours: String(f.operating_hours),
-            active: Boolean(f.active),
-          })),
-          dataSource: 'supabase_postgresql',
-        };
-      }
-    } catch {
-      // Fallback to local seed
+    const { data, error } = await client.from('facilities').select('*').order('code', { ascending: true });
+    if (!error && Array.isArray(data) && data.length > 0) {
+      return {
+        facilities: data.map((f) => ({
+          id: String(f.id),
+          code: String(f.code),
+          name: String(f.name),
+          type: f.type as FacilityRecord['type'],
+          city: String(f.city),
+          country: String(f.country),
+          address: String(f.address),
+          operatingHours: String(f.operating_hours),
+          active: Boolean(f.active),
+        })),
+        dataSource: 'supabase_postgresql',
+      };
     }
   }
 
@@ -264,6 +289,7 @@ export interface RecordScanParams {
   locationOverride?: string;
   scanMethod: NonNullable<TrackingEvent['scanMethod']>;
   notes: string;
+  internalNotes?: string;
   handlerName: string;
   staffId: string;
   operatorRole: TrackingEvent['operatorRole'];
@@ -278,13 +304,16 @@ export interface RecordScanParams {
   occurredAt?: string;
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function appendImmutableScanEvent(params: RecordScanParams): Promise<{
   shipment?: ShipmentRecord;
   dataSource: TrackingDataSource;
+  statusCode?: number;
   error?: string;
 }> {
-  if (!SHIPMENT_STATUSES.includes(params.status)) {
-    return { error: `Invalid shipment status: ${params.status}`, dataSource: 'local_demo_store' };
+  if (!ALL_SHIPMENT_STATUSES.includes(params.status)) {
+    return { error: `Invalid shipment status: ${params.status}`, statusCode: 400, dataSource: 'local_demo_store' };
   }
 
   const nowIso = params.occurredAt || new Date().toISOString();
@@ -292,83 +321,101 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
   const facility = facilities.find((f) => f.code === params.facilityCode?.toUpperCase());
   const effectiveReason =
     params.failedDeliveryReason ||
-    (params.status === 'Delivery attempted' ? params.exceptionMessage || 'Recipient unavailable at delivery address' : undefined);
+    (params.status === 'Delivery attempted' || params.status === 'Pickup Failed'
+      ? params.exceptionMessage || 'Recipient or sender unavailable at scheduled stop'
+      : undefined);
   const effectiveException = params.exceptionMessage || effectiveReason;
 
   const client = getSupabaseAdminClient();
 
   if (client) {
-    try {
-      const query = params.shipmentId
-        ? client.from('shipments').select('*').eq('id', params.shipmentId).maybeSingle()
-        : client.from('shipments').select('*').eq('tracking_number', params.trackingNumber.toUpperCase()).maybeSingle();
-      const { data: sbRow, error: sbErr } = await query;
+    const query = params.shipmentId
+      ? client.from('shipments').select('*').eq('id', params.shipmentId).maybeSingle()
+      : client.from('shipments').select('*').eq('tracking_number', params.trackingNumber.toUpperCase()).maybeSingle();
+    const { data: sbRow, error: sbErr } = await query;
 
-      if (!sbErr && sbRow) {
-        const location = facility
-          ? `${facility.name} (${facility.city}, ${facility.country})`
-          : params.locationOverride || String(sbRow.current_location);
+    if (sbErr) {
+      return { dataSource: 'supabase_postgresql', statusCode: 500, error: sbErr.message };
+    }
 
-        const nextPod =
-          params.status === 'Delivered'
-            ? {
-                signedBy: params.signedBy || String(sbRow.recipient_name),
-                deliveredAt: nowIso,
-                facilityRef: `${facility?.code || sbRow.destination_facility_code}-POD-${crypto.randomInt(1000, 9999)}`,
-                signatureDataUrl: params.signatureDataUrl,
-                photoStoragePath: params.photoStoragePath,
-                photoPreviewUrl: params.photoPreviewUrl,
-              }
-            : sbRow.proof_of_delivery;
-
-        const { error: insertErr } = await client.from('tracking_events').insert({
-          shipment_id: sbRow.id,
-          tracking_number: sbRow.tracking_number,
-          status: params.status,
-          location,
-          facility_id: facility?.id || null,
-          facility_code: facility?.code || params.facilityCode || sbRow.origin_facility_code,
-          facility_name: facility?.name || null,
-          scan_method: params.scanMethod,
-          notes: params.notes,
-          handler: params.handlerName,
-          staff_id: params.staffId.startsWith('usr_') ? null : params.staffId,
-          operator_role: params.operatorRole,
-          failed_delivery_reason: effectiveReason || null,
-          exception: Boolean(effectiveException),
-          occurred_at: nowIso,
-        });
-
-        if (insertErr) {
-          return { dataSource: 'supabase_postgresql', error: insertErr.message };
-        }
-
-        const updates: Record<string, unknown> = {
-          status: params.status,
-          current_location: location,
-          current_facility_code: facility?.code || params.facilityCode || sbRow.current_facility_code || null,
-          exception_message: effectiveException || null,
-          failed_delivery_reason: effectiveReason || null,
-          proof_of_delivery: nextPod || null,
-        };
-        if (params.status === 'Delivered') {
-          updates.driver_gps = null;
-          updates.failed_delivery_reason = null;
-        }
-        if (params.assignedDriverName) {
-          updates.assigned_driver_name = params.assignedDriverName;
-        }
-        await client.from('shipments').update(updates).eq('id', sbRow.id);
-
-        const refreshed = await findShipmentByTrackingOrPayload(String(sbRow.tracking_number));
-        return { shipment: refreshed.shipment || undefined, dataSource: 'supabase_postgresql' };
+    if (sbRow) {
+      const transition = canTransitionStatus(
+        sbRow.status as ShipmentStatus,
+        params.status,
+        (params.operatorRole === 'system' ? 'super_admin' : params.operatorRole || 'super_admin') as UserRole
+      );
+      if (!transition.allowed) {
+        return { dataSource: 'supabase_postgresql', statusCode: 400, error: transition.reason };
       }
-    } catch {
-      // Fallback gracefully to local store below
+
+      const location = facility
+        ? `${facility.name} (${facility.city}, ${facility.country})`
+        : params.locationOverride || String(sbRow.current_location);
+
+      const nextPod =
+        params.status === 'Delivered'
+          ? {
+              signedBy: params.signedBy || String(sbRow.recipient_name),
+              deliveredAt: nowIso,
+              facilityRef: `${facility?.code || sbRow.destination_facility_code}-POD-${crypto.randomInt(1000, 9999)}`,
+              signatureDataUrl: params.signatureDataUrl,
+              photoStoragePath: params.photoStoragePath,
+              photoPreviewUrl: params.photoPreviewUrl,
+            }
+          : sbRow.proof_of_delivery;
+
+      const { error: insertErr } = await client.from('tracking_events').insert({
+        shipment_id: sbRow.id,
+        tracking_number: sbRow.tracking_number,
+        status: params.status,
+        location,
+        facility_id: facility?.id && UUID_REGEX.test(facility.id) ? facility.id : null,
+        facility_code: facility?.code || params.facilityCode || sbRow.origin_facility_code,
+        facility_name: facility?.name || null,
+        scan_method: params.scanMethod,
+        notes: params.notes,
+        internal_notes: params.internalNotes || null,
+        handler: params.handlerName,
+        staff_id: UUID_REGEX.test(params.staffId) ? params.staffId : null,
+        operator_role: params.operatorRole,
+        failed_delivery_reason: effectiveReason || null,
+        exception: Boolean(effectiveException),
+        occurred_at: nowIso,
+      });
+
+      if (insertErr) {
+        return { dataSource: 'supabase_postgresql', statusCode: 500, error: insertErr.message };
+      }
+
+      const updates: Record<string, unknown> = {
+        status: params.status,
+        current_location: location,
+        current_facility_code: facility?.code || params.facilityCode || sbRow.current_facility_code || null,
+        exception_message: effectiveException || null,
+        failed_delivery_reason: effectiveReason || null,
+        proof_of_delivery: nextPod || null,
+      };
+      if (params.status === 'Delivered') {
+        updates.driver_gps = null;
+        updates.failed_delivery_reason = null;
+      }
+      if (params.assignedDriverId) {
+        updates.assigned_driver_id = UUID_REGEX.test(params.assignedDriverId) ? params.assignedDriverId : null;
+      }
+      if (params.assignedDriverName) {
+        updates.assigned_driver_name = params.assignedDriverName;
+      }
+      const { error: updErr } = await client.from('shipments').update(updates).eq('id', sbRow.id);
+      if (updErr) {
+        return { dataSource: 'supabase_postgresql', statusCode: 500, error: updErr.message };
+      }
+
+      const refreshed = await findShipmentByTrackingOrPayload(String(sbRow.tracking_number));
+      return { shipment: refreshed.shipment || undefined, dataSource: 'supabase_postgresql' };
     }
   }
 
-  // Persistent Local JSON Store fallback
+  // Local Store
   const s = store.getState();
   const cleanCode = params.trackingNumber.trim().toUpperCase();
   let lookup = cleanCode;
@@ -382,7 +429,20 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
     : s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === lookup);
 
   if (!shipment) {
-    return { error: `Shipment not found for reference: ${params.trackingNumber}`, dataSource: 'local_demo_store' };
+    return {
+      error: `Shipment not found for reference: ${params.trackingNumber}`,
+      statusCode: 404,
+      dataSource: 'local_demo_store',
+    };
+  }
+
+  const transition = canTransitionStatus(
+    shipment.status,
+    params.status,
+    (params.operatorRole === 'system' ? 'super_admin' : params.operatorRole || 'super_admin') as UserRole
+  );
+  if (!transition.allowed) {
+    return { error: transition.reason, statusCode: 400, dataSource: 'local_demo_store' };
   }
 
   const location = facility
@@ -398,13 +458,13 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
   shipment.exceptionMessage = effectiveException || undefined;
   shipment.failedDeliveryReason = params.status === 'Delivered' ? undefined : effectiveReason || undefined;
 
-  if (params.status === 'Assigned to delivery driver') {
+  if (params.status === 'Assigned to delivery driver' || params.status === 'Courier Assigned') {
     if (params.assignedDriverId) shipment.assignedDriverId = params.assignedDriverId;
     if (params.assignedDriverName) shipment.assignedDriverName = params.assignedDriverName;
   }
 
   if (params.status === 'Delivered') {
-    shipment.driverGps = undefined; // Auto-clear driver GPS upon delivery
+    shipment.driverGps = undefined;
     shipment.proofOfDelivery = {
       signedBy: params.signedBy || shipment.recipientName,
       deliveredAt: nowIso,
@@ -415,7 +475,6 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
     };
   }
 
-  // Append-only immutable event push
   shipment.events.push({
     id: `ev_${crypto.randomUUID().slice(0, 8)}`,
     shipmentId: shipment.id,
@@ -428,6 +487,7 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
     scanMethod: params.scanMethod,
     timestamp: nowIso,
     notes: params.notes,
+    internalNotes: params.internalNotes,
     handler: params.handlerName,
     staffId: params.staffId,
     operatorRole: params.operatorRole,
@@ -435,7 +495,7 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
     exception: Boolean(effectiveException),
   });
 
-  if (params.status === 'Collected by NineCargo') {
+  if (params.status === 'Collected by NineCargo' || params.status === 'Pickup Completed') {
     const linkedPickup = s.pickups.find((p) => p.shipmentId === shipment.id);
     if (linkedPickup) {
       linkedPickup.status = 'collected';
@@ -561,21 +621,20 @@ export async function recordFacilityTransfer(params: {
   store.save();
 
   const client = getSupabaseAdminClient();
-  if (client && !shipment.id.startsWith('shp_')) {
-    try {
-      await client.from('facility_transfers').insert({
-        shipment_id: shipment.id,
-        tracking_number: shipment.trackingNumber,
-        action_type: params.actionType,
-        from_facility_code: fromCode || null,
-        to_facility_code: targetFac.code,
-        performed_by_id: params.staffId.startsWith('usr_') ? null : params.staffId,
-        performed_by_name: params.handlerName,
-        notes: transfer.notes,
-        occurred_at: nowIso,
-      });
-    } catch {
-      // Non-fatal if migration 0002 hasn't been executed on Supabase yet
+  if (client && UUID_REGEX.test(shipment.id)) {
+    const { error } = await client.from('facility_transfers').insert({
+      shipment_id: shipment.id,
+      tracking_number: shipment.trackingNumber,
+      action_type: params.actionType,
+      from_facility_code: fromCode || null,
+      to_facility_code: targetFac.code,
+      performed_by_id: UUID_REGEX.test(params.staffId) ? params.staffId : null,
+      performed_by_name: params.handlerName,
+      notes: transfer.notes,
+      occurred_at: nowIso,
+    });
+    if (error) {
+      throw new Error(`Supabase facility_transfers insert failed: ${error.message}`);
     }
   }
 
@@ -603,11 +662,7 @@ export async function updateDriverGpsLocation(params: {
   if (shipment.status === 'Delivered') {
     return { ok: false, error: 'GPS tracking cannot be active after final delivery.' };
   }
-  if (
-    params.role === 'delivery_driver' &&
-    shipment.assignedDriverId &&
-    shipment.assignedDriverId !== params.driverId
-  ) {
+  if (params.role === 'delivery_driver' && shipment.assignedDriverId !== params.driverId) {
     return { ok: false, error: 'Only the assigned driver can publish GPS check-ins for this parcel.' };
   }
 
@@ -626,127 +681,206 @@ export async function updateDriverGpsLocation(params: {
   store.save();
 
   const client = getSupabaseAdminClient();
-  if (client) {
-    await client
+  if (client && UUID_REGEX.test(shipment.id)) {
+    const { error } = await client
       .from('shipments')
       .update({ driver_gps: snapshot })
-      .eq('tracking_number', shipment.trackingNumber)
-      .then(() => {});
+      .eq('tracking_number', shipment.trackingNumber);
+    if (error) {
+      throw new Error(`Supabase GPS update failed: ${error.message}`);
+    }
   }
 
   return { ok: true, shipment };
 }
 
-export async function clearDriverGpsLocation(trackingNumber: string): Promise<boolean> {
+export async function clearDriverGpsLocation(params: {
+  trackingNumber: string;
+  actorId: string;
+  actorRole: UserRole;
+}): Promise<{ ok: boolean; error?: string }> {
   const s = store.getState();
-  const shipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === trackingNumber.toUpperCase());
-  if (!shipment) return false;
+  const shipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === params.trackingNumber.toUpperCase());
+  if (!shipment) return { ok: false, error: 'Shipment not found.' };
+  if (params.actorRole === 'delivery_driver' && shipment.assignedDriverId !== params.actorId) {
+    return { ok: false, error: 'Only the assigned driver or dispatch supervisor can clear GPS telemetry.' };
+  }
   shipment.driverGps = undefined;
   store.save();
 
   const client = getSupabaseAdminClient();
-  if (client) {
-    await client
+  if (client && UUID_REGEX.test(shipment.id)) {
+    const { error } = await client
       .from('shipments')
       .update({ driver_gps: null })
-      .eq('tracking_number', shipment.trackingNumber)
-      .then(() => {});
+      .eq('tracking_number', shipment.trackingNumber);
+    if (error) {
+      throw new Error(`Supabase GPS clear failed: ${error.message}`);
+    }
   }
-  return true;
+  return { ok: true };
 }
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function syncCreatedShipmentToSupabase(shipment: ShipmentRecord): Promise<TrackingDataSource> {
   const client = getSupabaseAdminClient();
   if (!client || !UUID_REGEX.test(shipment.customerId)) {
     return 'local_demo_store';
   }
-  try {
-    const shipmentUuid = UUID_REGEX.test(shipment.id) ? shipment.id : crypto.randomUUID();
-    const { error } = await client.from('shipments').insert({
-      id: shipmentUuid,
-      tracking_number: shipment.trackingNumber,
-      barcode_payload: shipment.barcodePayload,
-      customer_id: shipment.customerId,
-      customer_email: shipment.customerEmail,
-      sender_name: shipment.senderName,
-      sender_company: shipment.senderCompany || null,
-      sender_city: shipment.senderCity,
-      sender_country: shipment.senderCountry,
-      sender_address: shipment.senderAddress,
-      sender_phone: shipment.senderPhone,
-      recipient_name: shipment.recipientName,
-      recipient_company: shipment.recipientCompany || null,
-      recipient_city: shipment.recipientCity,
-      recipient_country: shipment.recipientCountry,
-      recipient_address: shipment.recipientAddress,
-      recipient_phone: shipment.recipientPhone,
-      origin_facility_code: shipment.originFacilityCode,
-      destination_facility_code: shipment.destinationFacilityCode,
-      current_facility_code: shipment.currentFacilityCode || shipment.originFacilityCode,
-      service_method: shipment.serviceMethod,
-      service_name: shipment.serviceName,
-      package_category: shipment.packageCategory,
-      description: shipment.description,
-      hs_code: shipment.hsCode,
-      quantity: shipment.quantity,
-      actual_weight_kg: shipment.actualWeightKg,
-      length_cm: shipment.lengthCm,
-      width_cm: shipment.widthCm,
-      height_cm: shipment.heightCm,
-      dimensional_weight_kg: shipment.dimensionalWeightKg,
-      chargeable_weight_kg: shipment.chargeableWeightKg,
-      declared_value_usd: shipment.declaredValueUsd,
-      total_cost_usd: shipment.totalCostUsd,
-      incoterms: shipment.incoterms,
-      status: shipment.status,
-      current_location: shipment.currentLocation,
-      estimated_delivery: shipment.estimatedDelivery,
-      delivery_preferences: shipment.deliveryPreferences || null,
-      carrier_integration_mode: 'NINECARGO Courier Network',
-      is_demo_shipment: Boolean(shipment.isDemoShipment),
-    });
-    if (error) return 'local_demo_store';
+  const shipmentUuid = UUID_REGEX.test(shipment.id) ? shipment.id : crypto.randomUUID();
+  const { error } = await client.from('shipments').insert({
+    id: shipmentUuid,
+    order_reference: shipment.orderReference || null,
+    tracking_number: shipment.trackingNumber,
+    barcode_payload: shipment.barcodePayload,
+    customer_id: shipment.customerId,
+    customer_email: shipment.customerEmail,
+    sender_name: shipment.senderName,
+    sender_company: shipment.senderCompany || null,
+    sender_email: shipment.senderEmail || null,
+    sender_postal_code: shipment.senderPostalCode || null,
+    sender_city: shipment.senderCity,
+    sender_country: shipment.senderCountry,
+    sender_address: shipment.senderAddress,
+    sender_phone: shipment.senderPhone,
+    recipient_name: shipment.recipientName,
+    recipient_company: shipment.recipientCompany || null,
+    recipient_email: shipment.recipientEmail || null,
+    recipient_postal_code: shipment.recipientPostalCode || null,
+    recipient_city: shipment.recipientCity,
+    recipient_country: shipment.recipientCountry,
+    recipient_address: shipment.recipientAddress,
+    recipient_phone: shipment.recipientPhone,
+    origin_facility_code: shipment.originFacilityCode,
+    destination_facility_code: shipment.destinationFacilityCode,
+    current_facility_code: shipment.currentFacilityCode || shipment.originFacilityCode,
+    collection_method: shipment.collectionMethod || 'pickup',
+    delivery_method: shipment.deliveryMethod || 'door',
+    service_method: shipment.serviceMethod,
+    service_name: shipment.serviceName,
+    package_category: shipment.packageCategory,
+    description: shipment.description,
+    hs_code: shipment.hsCode,
+    quantity: shipment.quantity,
+    actual_weight_kg: shipment.actualWeightKg,
+    length_cm: shipment.lengthCm,
+    width_cm: shipment.widthCm,
+    height_cm: shipment.heightCm,
+    dimensional_weight_kg: shipment.dimensionalWeightKg,
+    chargeable_weight_kg: shipment.chargeableWeightKg,
+    declared_value_usd: shipment.declaredValueUsd,
+    currency: shipment.currency || 'USD',
+    taxes_usd: shipment.taxesUsd ?? 0,
+    handling_fee_usd: shipment.handlingFeeUsd ?? 0,
+    total_cost_usd: shipment.totalCostUsd,
+    incoterms: shipment.incoterms,
+    status: shipment.status,
+    payment_status: shipment.paymentStatus || 'unpaid',
+    current_location: shipment.currentLocation,
+    estimated_delivery: shipment.estimatedDelivery,
+    quote_id: shipment.quoteId || null,
+    idempotency_key: shipment.idempotencyKey || null,
+    terms_accepted_at: shipment.termsAcceptedAt || null,
+    prohibited_goods_confirmed: Boolean(shipment.prohibitedGoodsConfirmed),
+    delivery_preferences: shipment.deliveryPreferences || null,
+    carrier_integration_mode: 'NINECARGO Courier Network',
+    is_demo_shipment: Boolean(shipment.isDemoShipment),
+  });
+  if (error) {
+    throw new Error(`Supabase shipment insert failed: ${error.message}`);
+  }
 
-    for (const ev of shipment.events) {
-      await client.from('tracking_events').insert({
-        shipment_id: shipmentUuid,
-        tracking_number: shipment.trackingNumber,
-        status: ev.status,
-        location: ev.location,
-        facility_code: ev.facilityCode || null,
-        scan_method: ev.scanMethod || 'System Event',
-        notes: ev.notes,
-        handler: ev.handler,
-        operator_role: ev.operatorRole || 'customer',
-        occurred_at: ev.timestamp,
-      });
+  for (const ev of shipment.events) {
+    const { error: evErr } = await client.from('tracking_events').insert({
+      shipment_id: shipmentUuid,
+      tracking_number: shipment.trackingNumber,
+      status: ev.status,
+      location: ev.location,
+      facility_code: ev.facilityCode || null,
+      scan_method: ev.scanMethod || 'System Event',
+      notes: ev.notes,
+      internal_notes: ev.internalNotes || null,
+      handler: ev.handler,
+      operator_role: ev.operatorRole || 'customer',
+      occurred_at: ev.timestamp,
+    });
+    if (evErr) {
+      throw new Error(`Supabase initial tracking event insert failed: ${evErr.message}`);
     }
-    return 'supabase_postgresql';
-  } catch {
-    return 'local_demo_store';
+  }
+  return 'supabase_postgresql';
+}
+
+export async function syncPickupToSupabase(pickup: PickupRequestRecord): Promise<void> {
+  const client = getSupabaseAdminClient();
+  if (!client || !UUID_REGEX.test(pickup.id) || !UUID_REGEX.test(pickup.customerId)) return;
+  const { error } = await client.from('pickups').upsert({
+    id: pickup.id,
+    pickup_code: pickup.pickupCode,
+    customer_id: pickup.customerId,
+    shipment_id: pickup.shipmentId && UUID_REGEX.test(pickup.shipmentId) ? pickup.shipmentId : null,
+    tracking_number: pickup.trackingNumber || null,
+    company_or_name: pickup.companyOrName,
+    address: pickup.address,
+    city: pickup.city,
+    country: pickup.country,
+    pickup_date: pickup.pickupDate,
+    time_window: pickup.timeWindow,
+    package_count: pickup.packageCount,
+    total_weight_kg: pickup.totalWeightKg,
+    assigned_courier_id:
+      pickup.assignedCourierId && UUID_REGEX.test(pickup.assignedCourierId) ? pickup.assignedCourierId : null,
+    assigned_courier_name: pickup.assignedCourierName || null,
+    status: pickup.status,
+    created_at: pickup.createdAt,
+  });
+  if (error) {
+    throw new Error(`Supabase pickup sync failed: ${error.message}`);
+  }
+}
+
+export async function syncManifestToSupabase(manifest: CargoManifestRecord): Promise<void> {
+  const client = getSupabaseAdminClient();
+  if (!client || !UUID_REGEX.test(manifest.id)) return;
+  const { error } = await client.from('cargo_manifests').upsert({
+    id: manifest.id,
+    manifest_code: manifest.manifestCode,
+    transport_mode: manifest.transportMode,
+    carrier_partner: manifest.carrierPartner,
+    vessel_or_flight_ref: manifest.vesselOrFlightRef,
+    origin_facility_code: manifest.originFacilityCode,
+    destination_facility_code: manifest.destinationFacilityCode,
+    departure_at: manifest.departureAt,
+    estimated_arrival_at: manifest.estimatedArrivalAt,
+    tracking_numbers: manifest.trackingNumbers,
+    status: manifest.status,
+    created_by_id: UUID_REGEX.test(manifest.createdById) ? manifest.createdById : null,
+    created_by_name: manifest.createdByName,
+    notes: manifest.notes || null,
+    created_at: manifest.createdAt,
+    updated_at: manifest.updatedAt,
+  });
+  if (error) {
+    throw new Error(`Supabase cargo manifest sync failed: ${error.message}`);
   }
 }
 
 export async function syncFacilityToSupabase(facility: FacilityRecord): Promise<void> {
   const client = getSupabaseAdminClient();
   if (!client) return;
-  try {
-    await client.from('facilities').upsert(
-      {
-        code: facility.code,
-        name: facility.name,
-        type: facility.type,
-        city: facility.city,
-        country: facility.country,
-        address: facility.address,
-        operating_hours: facility.operatingHours,
-        active: facility.active,
-      },
-      { onConflict: 'code' }
-    );
-  } catch {
-    // non-fatal if Supabase schema isn't migrated yet
+  const { error } = await client.from('facilities').upsert(
+    {
+      code: facility.code,
+      name: facility.name,
+      type: facility.type,
+      city: facility.city,
+      country: facility.country,
+      address: facility.address,
+      operating_hours: facility.operatingHours,
+      active: facility.active,
+    },
+    { onConflict: 'code' }
+  );
+  if (error) {
+    throw new Error(`Supabase facility sync failed: ${error.message}`);
   }
 }

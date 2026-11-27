@@ -1,10 +1,12 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import express, { type Request } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  ALL_SHIPMENT_STATUSES,
   SHIPMENT_STATUSES,
+  type CargoManifestRecord,
   type FacilityTransferRecord,
   type FacilityType,
   type IntegrationStatus,
@@ -13,29 +15,48 @@ import {
   type ShipmentRecord,
   type ShipmentStatus,
 } from './src/types/logistics.ts';
+import { SERVER_BRAND } from './server/brand.ts';
 import { calculateQuotes, COUNTRIES } from './server/rateEngine.ts';
 import {
   type AuthenticatedRequest,
+  checkLoginThrottle,
+  clearFailedLogin,
+  generateOpaqueToken,
+  hashOpaqueToken,
   hashPassword,
+  isOriginAllowed,
+  isPortalAdminRole,
   isStaffRole,
   isValidEmail,
+  isValidPhone,
+  isValidPostalCode,
+  PORTAL_ADMIN_ROLES,
   rateLimit,
+  recordFailedLogin,
   requireAuth,
   requireRoles,
+  revokeToken,
   ROLE_ALLOWED_SCAN_STATUSES,
   sanitizePositiveNumber,
   sanitizeText,
   signAuthToken,
-  STAFF_ROLES,
   verifyPassword,
 } from './server/security.ts';
 import { store, type StoredUser } from './server/store.ts';
 import {
   createSignedShipmentFileUrl,
+  getPersistenceMode,
   getSupabaseConfigStatus,
   uploadShipmentFileToStorage,
 } from './server/supabase.ts';
 import { testServerIntegration } from './server/integrations.ts';
+import {
+  createPaymentCheckoutSession,
+  getPaymentProviderConfig,
+  processVerifiedPaymentWebhook,
+  recordOfflineSettlement,
+} from './server/payments.ts';
+import { dispatchTransactionalNotification, getNotificationProviderStatus } from './server/notifications.ts';
 import {
   appendImmutableScanEvent,
   clearDriverGpsLocation,
@@ -46,16 +67,19 @@ import {
   sanitizePublicTrackingRecord,
   syncCreatedShipmentToSupabase,
   syncFacilityToSupabase,
+  syncManifestToSupabase,
+  syncPickupToSupabase,
   updateDriverGpsLocation,
 } from './server/trackingRepo.ts';
 
 interface RequestWithRawBody extends Request {
   rawBody?: string;
+  rawBodyBuffer?: Buffer;
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-const CANONICAL_ORIGIN = process.env.CANONICAL_ORIGIN?.trim() || 'https://ninecargo.com';
-const app = express();
+const CANONICAL_ORIGIN = SERVER_BRAND.canonicalOrigin;
+export const app = express();
 
 app.set('trust proxy', 1);
 app.use(
@@ -63,6 +87,7 @@ app.use(
     limit: '5mb',
     verify: (req, _res, buf) => {
       (req as RequestWithRawBody).rawBody = buf.toString('utf8');
+      (req as RequestWithRawBody).rawBodyBuffer = Buffer.from(buf);
     },
   })
 );
@@ -81,8 +106,36 @@ app.use((req, res, next) => {
   }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const origin = req.headers.origin;
+  if (req.path.startsWith('/api/') && origin) {
+    if (!isOriginAllowed(origin)) {
+      res.status(403).json({ error: 'CORS origin not permitted.' });
+      return;
+    }
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
   next();
 });
+
+function requirePersistenceAvailable(_req: Request, res: Response, next: NextFunction): void {
+  if (getPersistenceMode() === 'unavailable') {
+    res.status(503).json({
+      error:
+        'Database persistence is unavailable in production without SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY configuration.',
+      code: 'DB_UNAVAILABLE',
+    });
+    return;
+  }
+  next();
+}
 
 function generateTrackingNumber(originCode: string, destCode: string): string {
   return generateUnpredictableTrackingNumber(originCode, destCode);
@@ -99,9 +152,11 @@ function resolveFacilityCodeForCountry(countryCode: string): string {
 
 function getIntegrationsStatus(): IntegrationStatus[] {
   const sbStatus = getSupabaseConfigStatus();
-  const stripeReady = Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+  const paymentCfg = getPaymentProviderConfig();
+  const notifCfg = getNotificationProviderStatus();
+  const stripeReady = paymentCfg.configured;
   const mapsReady = Boolean(process.env.GOOGLE_MAPS_API_KEY?.trim() || process.env.VITE_GOOGLE_MAPS_API_KEY?.trim());
-  const messagingReady = Boolean(process.env.SENDGRID_API_KEY?.trim() || process.env.TWILIO_ACCOUNT_SID?.trim());
+  const messagingReady = notifCfg.emailProvider !== 'unconfigured' || notifCfg.smsProvider !== 'unconfigured';
   const linehaulReady = Boolean(process.env.AIR_CARGO_LINEHAUL_API_KEY?.trim());
 
   return [
@@ -138,11 +193,11 @@ function getIntegrationsStatus(): IntegrationStatus[] {
     },
     {
       id: 'messaging',
-      name: 'Email & SMS Notification Gateway (SendGrid / Twilio)',
+      name: 'Email & SMS Notification Gateway (Resend / Twilio)',
       category: 'Messaging',
       configured: messagingReady,
       mode: messagingReady ? 'Live Connected' : 'Not Configured (Integration Ready)',
-      requiredEnvVars: ['SENDGRID_API_KEY', 'TWILIO_ACCOUNT_SID'],
+      requiredEnvVars: ['RESEND_API_KEY', 'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN'],
       capabilities: ['Milestone Email Alerts', 'Delivery Attempt Notifications', 'Customs Release Updates'],
     },
     {
@@ -162,11 +217,17 @@ function getIntegrationsStatus(): IntegrationStatus[] {
 // ============================================================================
 
 app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    brand: 'NINECARGO',
+  const sb = getSupabaseConfigStatus();
+  const persistenceMode = getPersistenceMode();
+  const status = persistenceMode === 'unavailable' ? 'degraded' : 'ok';
+  res.status(persistenceMode === 'unavailable' ? 503 : 200).json({
+    status,
+    brand: SERVER_BRAND.companyName,
     canonicalOrigin: CANONICAL_ORIGIN,
-    supabase: getSupabaseConfigStatus(),
+    persistenceMode,
+    supabase: sb,
+    payments: getPaymentProviderConfig(),
+    notifications: getNotificationProviderStatus(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -210,6 +271,7 @@ app.post('/api/quotes', rateLimit('quotes', 45, 60_000), (req, res) => {
   const methodId = sanitizeText(body.methodId, 40) as ServiceMethodId | '';
   const packageCategory = (sanitizeText(body.packageCategory, 80) ||
     'E-commerce Retail Goods') as PackageCategory;
+  const currency = (sanitizeText(body.currency, 6).toUpperCase() || 'USD') as 'USD' | 'EUR' | 'GBP' | 'CAD';
   const isBusinessAccount = Boolean(body.isBusinessAccount);
 
   const quotes = calculateQuotes(
@@ -225,6 +287,7 @@ app.post('/api/quotes', rateLimit('quotes', 45, 60_000), (req, res) => {
       methodId: methodId || undefined,
       packageCategory,
       declaredValueUsd,
+      currency,
       isBusinessAccount,
       negotiatedDiscountPct: isBusinessAccount ? 12 : 0,
     },
@@ -236,11 +299,11 @@ app.post('/api/quotes', rateLimit('quotes', 45, 60_000), (req, res) => {
   res.json({
     quotes,
     disclaimer:
-      'Estimates generated by the NINECARGO Proprietary Tariff Engine (ninecargo.com) for Europe, the United States, and Canada. Final duties, VAT, and destination customs levies depend on HS classification and destination country regulations.',
+      'Estimates calculated from the NINECARGO Tariff Engine (ninecargo.com) for Europe, the United States, and Canada. Final duties, VAT, and destination customs levies depend on HS classification and destination country regulations.',
   });
 });
 
-app.get('/api/track/:trackingNumber', rateLimit('track', 60, 60_000), async (req, res) => {
+app.get('/api/track/:trackingNumber', requirePersistenceAvailable, rateLimit('track', 60, 60_000), async (req, res) => {
   const code = sanitizeText(req.params.trackingNumber, 80).toUpperCase();
   if (!code) {
     res.status(400).json({ error: 'Tracking number is required.' });
@@ -319,15 +382,23 @@ app.post('/api/contact', rateLimit('contact', 15, 60_000), (req, res) => {
 
 app.get('/api/auth/admin-status', (_req, res) => {
   const envPasscodeActive = Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim());
+  const demoAccountsEnabled =
+    process.env.NODE_ENV !== 'production' || process.env.ENABLE_DEMO_ACCOUNTS === 'true';
   res.json({
     adminClaimed: store.hasAdminClaimed(),
     envPasscodeActive,
+    bootstrapConfigured: store.isBootstrapConfigured(),
+    demoAccountsEnabled,
   });
 });
 
-app.post('/api/auth/claim-admin', rateLimit('auth', 10, 60_000), (req, res) => {
+app.post('/api/auth/claim-admin', requirePersistenceAvailable, rateLimit('auth_bootstrap', 10, 60_000), (req, res) => {
   const s = store.getState();
-  const envPasscode = process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim();
+  if (store.hasAdminClaimed()) {
+    res.status(403).json({ error: 'Super Admin access has already been claimed. Please sign in normally.' });
+    return;
+  }
+
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const fullName = sanitizeText(req.body?.fullName, 100) || 'Global Operations Administrator';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -338,45 +409,50 @@ app.post('/api/auth/claim-admin', rateLimit('auth', 10, 60_000), (req, res) => {
     return;
   }
 
-  if (envPasscode) {
-    const a = Buffer.from(passcode);
-    const b = Buffer.from(envPasscode);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      res.status(403).json({ error: 'Invalid administrator setup passcode.' });
-      return;
-    }
-  } else if (store.hasAdminClaimed()) {
-    res.status(403).json({ error: 'Super Admin access has already been claimed. Please sign in normally.' });
+  const secretCheck = store.verifyBootstrapSecret(passcode);
+  if (!secretCheck.ok) {
+    store.addAudit({
+      actorId: 'anonymous',
+      actorEmail: email,
+      actorRole: 'anonymous',
+      action: 'ADMIN_BOOTSTRAP_DENIED',
+      target: email,
+      details: secretCheck.error || 'Bootstrap secret verification failed.',
+      ip: req.ip || 'unknown',
+    });
+    res.status(403).json({ error: secretCheck.error });
     return;
   }
 
-  if (password.length < 8) {
-    res.status(400).json({ error: 'Administrator password must be at least 8 characters.' });
+  if (password.length < 10) {
+    res.status(400).json({ error: 'Administrator password must be at least 10 characters.' });
     return;
   }
 
-  let user = s.users.find((u) => u.email === email);
-  if (user) {
-    user.role = 'super_admin';
-    user.passwordHash = hashPassword(password);
-    user.fullName = fullName;
-  } else {
-    user = {
-      id: `usr_admin_${crypto.randomUUID().slice(0, 8)}`,
-      email,
-      passwordHash: hashPassword(password),
-      fullName,
-      role: 'super_admin',
-      accountType: 'business',
-      companyName: 'NINECARGO Courier HQ',
-      country: 'NL',
-      assignedFacilityCode: 'AMS-IDC-01',
-      negotiatedDiscountPct: 0,
-      notificationPrefs: { email: true, sms: false, inApp: true },
-      createdAt: new Date().toISOString(),
-    };
-    s.users.push(user);
+  // Never allow bootstrap claim to take over or promote an existing user account
+  if (s.users.some((u) => u.email === email)) {
+    res.status(409).json({
+      error: 'An account with this email already exists. Bootstrap requires a dedicated new administrator email.',
+    });
+    return;
   }
+
+  const user: StoredUser = {
+    id: crypto.randomUUID(),
+    email,
+    passwordHash: hashPassword(password),
+    fullName,
+    role: 'super_admin',
+    accountType: 'business',
+    companyName: `${SERVER_BRAND.companyName} Courier HQ`,
+    country: 'NL',
+    assignedFacilityCode: 'AMS-IDC-01',
+    negotiatedDiscountPct: 0,
+    emailVerified: true,
+    notificationPrefs: { email: true, sms: false, inApp: true },
+    createdAt: new Date().toISOString(),
+  };
+  s.users.push(user);
   s.adminClaimed = true;
   store.addAudit({
     actorId: user.id,
@@ -384,15 +460,15 @@ app.post('/api/auth/claim-admin', rateLimit('auth', 10, 60_000), (req, res) => {
     actorRole: 'super_admin',
     action: 'ADMIN_BOOTSTRAP_CLAIMED',
     target: user.email,
-    details: 'Super Admin account initialized via secure setup.',
+    details: 'Initial Super Admin account claimed via verified bootstrap secret.',
     ip: req.ip || 'unknown',
   });
 
   const token = signAuthToken({ sub: user.id, email: user.email, role: user.role });
-  res.json({ token, user: store.toPublicUser(user) });
+  res.status(201).json({ token, user: store.toPublicUser(user) });
 });
 
-app.post('/api/auth/register', rateLimit('auth', 15, 60_000), (req, res) => {
+app.post('/api/auth/register', requirePersistenceAvailable, rateLimit('auth_register', 15, 60_000), async (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const fullName = sanitizeText(req.body?.fullName, 100);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -405,6 +481,10 @@ app.post('/api/auth/register', rateLimit('auth', 15, 60_000), (req, res) => {
     res.status(400).json({ error: 'Full name, valid email, and password (8+ chars) are required.' });
     return;
   }
+  if (phone && !isValidPhone(phone)) {
+    res.status(400).json({ error: 'Please provide a valid international contact phone number.' });
+    return;
+  }
 
   const s = store.getState();
   if (s.users.some((u) => u.email === email)) {
@@ -412,8 +492,9 @@ app.post('/api/auth/register', rateLimit('auth', 15, 60_000), (req, res) => {
     return;
   }
 
+  const nowIso = new Date().toISOString();
   const newUser: StoredUser = {
-    id: `usr_${crypto.randomUUID().slice(0, 10)}`,
+    id: crypto.randomUUID(),
     email,
     passwordHash: hashPassword(password),
     fullName,
@@ -423,6 +504,7 @@ app.post('/api/auth/register', rateLimit('auth', 15, 60_000), (req, res) => {
     phone,
     country,
     negotiatedDiscountPct: accountType === 'business' ? 10 : 0,
+    emailVerified: false,
     notificationPrefs: { email: true, sms: false, inApp: true },
     deliveryPreferences: {
       signatureRequired: true,
@@ -430,23 +512,33 @@ app.post('/api/auth/register', rateLimit('auth', 15, 60_000), (req, res) => {
       preferredWindow: '09:00 – 13:00 Local',
       deliveryInstructions: '',
     },
-    apiReadyKeyPrefix: accountType === 'business' ? `na_live_${crypto.randomBytes(4).toString('hex')}` : undefined,
-    createdAt: new Date().toISOString(),
+    apiReadyKeyPrefix: accountType === 'business' ? `nc_live_${crypto.randomBytes(4).toString('hex')}` : undefined,
+    createdAt: nowIso,
   };
 
-  s.users.push(newUser);
-  s.notifications.unshift({
-    id: `ntf_${crypto.randomUUID().slice(0, 8)}`,
+  const verificationRaw = generateOpaqueToken(24);
+  s.emailVerificationTokens.push({
+    id: crypto.randomUUID(),
     userId: newUser.id,
-    channel: 'in_app',
-    title: 'Welcome to NINECARGO Courier Network',
+    email: newUser.email,
+    tokenHash: hashOpaqueToken(verificationRaw),
+    expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
+    createdAt: nowIso,
+  });
+
+  s.users.push(newUser);
+  await dispatchTransactionalNotification({
+    userId: newUser.id,
+    email: newUser.email,
+    phone: newUser.phone,
+    prefs: newUser.notificationPrefs,
+    subject: `Welcome to ${SERVER_BRAND.companyName} Courier Network`,
     body:
       accountType === 'business'
-        ? 'Your Business Account includes 10% tier freight savings, bulk CSV uploads, and API readiness.'
+        ? `Your Business Account is ready. Verify your email using verification code ${verificationRaw.slice(0, 12)} in account settings when email delivery is configured.`
         : 'Your customer portal is ready for parcel bookings, printable labels, customs PDFs, and live tracking.',
-    read: false,
-    createdAt: new Date().toISOString(),
   });
+
   store.addAudit({
     actorId: newUser.id,
     actorEmail: newUser.email,
@@ -461,18 +553,41 @@ app.post('/api/auth/register', rateLimit('auth', 15, 60_000), (req, res) => {
   res.status(201).json({ token, user: store.toPublicUser(newUser) });
 });
 
-app.post('/api/auth/login', rateLimit('auth', 20, 60_000), (req, res) => {
+app.post('/api/auth/login', requirePersistenceAvailable, rateLimit('auth_login', 25, 60_000), (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const ip = req.ip || 'unknown';
   if (!email || !password) {
     res.status(400).json({ error: 'Email and password are required.' });
     return;
   }
+
+  const throttle = checkLoginThrottle(ip, email);
+  if (!throttle.allowed) {
+    res.setHeader('Retry-After', String(throttle.retryAfterSec || 900));
+    res.status(429).json({
+      error: `Too many failed sign-in attempts. Account login temporarily locked for ${throttle.retryAfterSec || 900} seconds.`,
+    });
+    return;
+  }
+
   const user = store.getState().users.find((u) => u.email === email);
   if (!user || !verifyPassword(password, user.passwordHash)) {
+    recordFailedLogin(ip, email);
+    store.addAudit({
+      actorId: 'anonymous',
+      actorEmail: email,
+      actorRole: 'anonymous',
+      action: 'USER_LOGIN_FAILED',
+      target: email,
+      details: 'Invalid credentials submitted.',
+      ip,
+    });
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
+
+  clearFailedLogin(ip, email);
   store.addAudit({
     actorId: user.id,
     actorEmail: user.email,
@@ -480,13 +595,116 @@ app.post('/api/auth/login', rateLimit('auth', 20, 60_000), (req, res) => {
     action: 'USER_LOGIN',
     target: user.email,
     details: 'Authenticated via credentials.',
-    ip: req.ip || 'unknown',
+    ip,
   });
   const token = signAuthToken({ sub: user.id, email: user.email, role: user.role });
   res.json({ token, user: store.toPublicUser(user) });
 });
 
-app.post('/api/auth/demo-customer', rateLimit('auth', 20, 60_000), (req, res) => {
+app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
+  await revokeToken(req.authUser!.jti, req.authUser!.exp);
+  store.addAudit({
+    actorId: req.authUser!.sub,
+    actorEmail: req.authUser!.email,
+    actorRole: req.authUser!.role,
+    action: 'USER_LOGOUT',
+    target: req.authUser!.email,
+    details: 'Session token revoked upon explicit sign-out.',
+    ip: req.ip || 'unknown',
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/password-reset/request', requirePersistenceAvailable, rateLimit('auth_reset', 8, 60_000), async (req, res) => {
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: 'Valid email address is required.' });
+    return;
+  }
+  const s = store.getState();
+  const user = s.users.find((u) => u.email === email);
+  if (user) {
+    const rawToken = generateOpaqueToken(24);
+    const now = Date.now();
+    s.passwordResetTokens.push({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      email: user.email,
+      tokenHash: hashOpaqueToken(rawToken),
+      expiresAt: new Date(now + 60 * 60_000).toISOString(),
+      createdAt: new Date(now).toISOString(),
+    });
+    store.save();
+
+    await dispatchTransactionalNotification({
+      userId: user.id,
+      email: user.email,
+      prefs: { email: true, sms: false, inApp: false },
+      subject: `${SERVER_BRAND.companyName} Password Reset Request`,
+      body: `Use this one-time reset token within 60 minutes: ${rawToken}. If you did not request this, ignore this message.`,
+    });
+
+    store.addAudit({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'PASSWORD_RESET_REQUESTED',
+      target: user.email,
+      details: 'Issued time-limited password reset token.',
+      ip: req.ip || 'unknown',
+    });
+  }
+
+  res.json({
+    ok: true,
+    message: 'If an account matches this email, a password reset token has been dispatched.',
+  });
+});
+
+app.post('/api/auth/password-reset/confirm', requirePersistenceAvailable, rateLimit('auth_reset', 10, 60_000), (req, res) => {
+  const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!token || newPassword.length < 8) {
+    res.status(400).json({ error: 'Valid reset token and new password (8+ chars) are required.' });
+    return;
+  }
+
+  const s = store.getState();
+  const hashed = hashOpaqueToken(token);
+  const nowMs = Date.now();
+  const rec = s.passwordResetTokens.find(
+    (r) => r.tokenHash === hashed && !r.usedAt && new Date(r.expiresAt).getTime() > nowMs
+  );
+  if (!rec) {
+    res.status(400).json({ error: 'Password reset token is invalid or expired.' });
+    return;
+  }
+
+  const user = s.users.find((u) => u.id === rec.userId);
+  if (!user) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+
+  user.passwordHash = hashPassword(newPassword);
+  rec.usedAt = new Date().toISOString();
+  store.addAudit({
+    actorId: user.id,
+    actorEmail: user.email,
+    actorRole: user.role,
+    action: 'PASSWORD_RESET_COMPLETED',
+    target: user.email,
+    details: 'Password updated via verified reset token.',
+    ip: req.ip || 'unknown',
+  });
+  res.json({ ok: true, message: 'Password updated. You may now sign in.' });
+});
+
+app.post('/api/auth/demo-customer', requirePersistenceAvailable, rateLimit('auth_demo', 20, 60_000), (req, res) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEMO_ACCOUNTS !== 'true') {
+    res.status(403).json({ error: 'Demo customer accounts are disabled in production.' });
+    return;
+  }
   const mode = req.body?.mode === 'business' ? 'business' : 'individual';
   const targetId = mode === 'business' ? 'usr_demo_business' : 'usr_demo_customer';
   const user = store.getState().users.find((u) => u.id === targetId && u.role === 'customer');
@@ -560,7 +778,7 @@ app.get('/api/auth/export-data', requireAuth, (req: AuthenticatedRequest, res) =
 // CUSTOMER SHIPMENTS, BULK CSV, INVOICES, PICKUPS, ADDRESSES, SUPPORT
 // ============================================================================
 
-app.get('/api/shipments', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/shipments', requireAuth, requirePersistenceAvailable, (req: AuthenticatedRequest, res) => {
   const s = store.getState();
   const auth = req.authUser!;
   if (!isStaffRole(auth.role)) {
@@ -568,29 +786,47 @@ app.get('/api/shipments', requireAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
   if (auth.role === 'delivery_driver') {
-    const assigned = s.shipments.filter(
-      (sh) =>
-        sh.assignedDriverId === auth.sub ||
-        [
-          'Received at destination facility',
-          'Assigned to delivery driver',
-          'Out for delivery',
-          'Delivery attempted',
-          'Delivered',
-        ].includes(sh.status)
+    res.json({ shipments: s.shipments.filter((sh) => sh.assignedDriverId === auth.sub) });
+    return;
+  }
+  if (auth.role === 'collection_courier') {
+    const myPickupShipmentIds = new Set(
+      s.pickups.filter((p) => p.assignedCourierId === auth.sub && p.shipmentId).map((p) => p.shipmentId!)
     );
-    res.json({ shipments: assigned });
+    res.json({ shipments: s.shipments.filter((sh) => myPickupShipmentIds.has(sh.id)) });
     return;
   }
   res.json({ shipments: s.shipments });
 });
 
-function createShipmentFromPayload(
+async function createShipmentFromPayload(
   body: Record<string, unknown>,
   user: StoredUser,
-  ip: string
-): { shipment?: ShipmentRecord; error?: string } {
+  ip: string,
+  options?: { idempotencyKey?: string; skipTermsCheck?: boolean }
+): Promise<{ shipment?: ShipmentRecord; duplicate?: boolean; error?: string }> {
   const s = store.getState();
+  const rawIdempotencyKey =
+    sanitizeText(options?.idempotencyKey || body.idempotencyKey, 120) || undefined;
+
+  if (rawIdempotencyKey) {
+    const existing = s.shipments.find(
+      (sh) => sh.customerId === user.id && sh.idempotencyKey === rawIdempotencyKey
+    );
+    if (existing) {
+      return { shipment: existing, duplicate: true };
+    }
+  }
+
+  if (!options?.skipTermsCheck) {
+    if (body.prohibitedGoodsConfirmed !== true || body.termsAccepted !== true) {
+      return {
+        error:
+          'You must confirm prohibited-goods compliance and accept NINECARGO shipping terms before booking.',
+      };
+    }
+  }
+
   const senderCountry = sanitizeText(body.senderCountry, 4).toUpperCase() || user.country || 'DE';
   const recipientCountry = sanitizeText(body.recipientCountry, 4).toUpperCase() || 'US';
   const senderCity = sanitizeText(body.senderCity, 80);
@@ -599,8 +835,15 @@ function createShipmentFromPayload(
   const recipientName = sanitizeText(body.recipientName, 100);
   const senderAddress = sanitizeText(body.senderAddress, 180);
   const recipientAddress = sanitizeText(body.recipientAddress, 180);
-  const senderPhone = sanitizeText(body.senderPhone, 40) || user.phone || '+00 000 000';
-  const recipientPhone = sanitizeText(body.recipientPhone, 40) || '+00 000 000';
+  const senderPhone = sanitizeText(body.senderPhone, 40) || user.phone || '';
+  const recipientPhone = sanitizeText(body.recipientPhone, 40);
+  const senderEmail = sanitizeText(body.senderEmail, 160).toLowerCase() || user.email;
+  const recipientEmail = sanitizeText(body.recipientEmail, 160).toLowerCase();
+  const senderPostalCode = sanitizeText(body.senderPostalCode, 20);
+  const recipientPostalCode = sanitizeText(body.recipientPostalCode, 20);
+  const collectionMethod = body.collectionMethod === 'dropoff' ? ('dropoff' as const) : ('pickup' as const);
+  const deliveryMethod = body.deliveryMethod === 'depot_pickup' ? ('depot_pickup' as const) : ('door' as const);
+  const currency = (sanitizeText(body.currency, 6).toUpperCase() || 'USD') as 'USD' | 'EUR' | 'GBP' | 'CAD';
   const description = sanitizeText(body.description, 200);
   const hsCode = sanitizeText(body.hsCode, 20) || '8471.30.00';
   const serviceMethod = (sanitizeText(body.serviceMethod, 40) || 'express_air') as ServiceMethodId;
@@ -609,6 +852,18 @@ function createShipmentFromPayload(
 
   if (!senderCity || !recipientCity || !recipientName || !recipientAddress || !description) {
     return { error: 'Sender city, recipient name/address/city, and goods description are required.' };
+  }
+  if (!isValidPhone(senderPhone) || !isValidPhone(recipientPhone)) {
+    return { error: 'Valid international sender and recipient contact phone numbers are required.' };
+  }
+  if (senderEmail && !isValidEmail(senderEmail)) {
+    return { error: 'Sender email format is invalid.' };
+  }
+  if (recipientEmail && !isValidEmail(recipientEmail)) {
+    return { error: 'Recipient email format is invalid.' };
+  }
+  if (!isValidPostalCode(senderPostalCode) || !isValidPostalCode(recipientPostalCode)) {
+    return { error: 'Postal code format is invalid.' };
   }
 
   const weightKg = sanitizePositiveNumber(body.weightKg, 5, 25000);
@@ -641,6 +896,7 @@ function createShipmentFromPayload(
       methodId: serviceMethod,
       packageCategory,
       declaredValueUsd,
+      currency,
       isBusinessAccount: user.accountType === 'business',
       negotiatedDiscountPct: user.negotiatedDiscountPct,
     },
@@ -652,13 +908,14 @@ function createShipmentFromPayload(
   const quote = quotes[0];
   if (!quote || quote.blocked) {
     return {
-      error: quote?.complianceAlerts.join(' ') || 'Route or cargo requires manual compliance approval.',
+      error: quote?.complianceAlerts.join(' ') || 'Selected service or corridor requires manual compliance approval.',
     };
   }
 
   const nowIso = new Date().toISOString();
-  const shipmentId = `shp_${crypto.randomUUID().slice(0, 8)}`;
-  const invoiceId = `inv_${crypto.randomUUID().slice(0, 8)}`;
+  const shipmentId = crypto.randomUUID();
+  const invoiceId = crypto.randomUUID();
+  const orderReference = `ORD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const trackingNumber = generateTrackingNumber(senderCountry, recipientCountry);
   const trackingToken = trackingNumber.split('-')[2] || trackingNumber.slice(-10);
   const originFacilityCode =
@@ -666,22 +923,28 @@ function createShipmentFromPayload(
   const destinationFacilityCode =
     sanitizeText(body.destinationFacilityCode, 20) || resolveFacilityCodeForCountry(recipientCountry);
   const barcodePayload = `LBZ|${senderCountry}${recipientCountry}|${trackingToken}|${originFacilityCode}|${destinationFacilityCode}|${quote.methodId.toUpperCase().slice(0, 3)}`;
-  const initialStatus: ShipmentStatus = body.schedulePickup ? 'Collection scheduled' : 'Shipment booking';
+  const shouldSchedulePickup = Boolean(body.schedulePickup) && collectionMethod === 'pickup';
+  const initialStatus: ShipmentStatus = shouldSchedulePickup ? 'Collection scheduled' : 'Shipment booking';
 
   const shipment: ShipmentRecord = {
     id: shipmentId,
+    orderReference,
     trackingNumber,
     barcodePayload,
     customerId: user.id,
     customerEmail: user.email,
     senderName,
     senderCompany: sanitizeText(body.senderCompany, 120) || user.companyName,
+    senderEmail,
+    senderPostalCode: senderPostalCode || undefined,
     senderCity,
     senderCountry,
     senderAddress: senderAddress || `${senderCity} Dispatch Address`,
     senderPhone,
     recipientName,
     recipientCompany: sanitizeText(body.recipientCompany, 120),
+    recipientEmail: recipientEmail || undefined,
+    recipientPostalCode: recipientPostalCode || undefined,
     recipientCity,
     recipientCountry,
     recipientAddress,
@@ -689,6 +952,8 @@ function createShipmentFromPayload(
     originFacilityCode,
     destinationFacilityCode,
     currentFacilityCode: originFacilityCode,
+    collectionMethod,
+    deliveryMethod,
     serviceMethod: quote.methodId,
     serviceName: quote.serviceName,
     packageCategory,
@@ -702,11 +967,19 @@ function createShipmentFromPayload(
     dimensionalWeightKg: quote.dimensionalWeightKg,
     chargeableWeightKg: quote.chargeableWeightKg,
     declaredValueUsd,
+    currency: quote.currency,
+    taxesUsd: quote.taxesUsd,
+    handlingFeeUsd: quote.handlingFeeUsd,
     totalCostUsd: quote.totalUsd,
     incoterms,
     status: initialStatus,
+    paymentStatus: 'unpaid',
     currentLocation: `${senderCity}, ${senderCountry}`,
     estimatedDelivery: addDaysIso(quote.maxTransitDays),
+    quoteId: quote.quoteId,
+    idempotencyKey: rawIdempotencyKey,
+    termsAcceptedAt: nowIso,
+    prohibitedGoodsConfirmed: true,
     createdAt: nowIso,
     updatedAt: nowIso,
     invoiceId,
@@ -715,7 +988,7 @@ function createShipmentFromPayload(
     isDemoShipment: false,
     events: [
       {
-        id: `ev_${crypto.randomUUID().slice(0, 8)}`,
+        id: crypto.randomUUID(),
         shipmentId,
         trackingNumber,
         status: 'Shipment booking',
@@ -723,15 +996,15 @@ function createShipmentFromPayload(
         facilityCode: originFacilityCode,
         scanMethod: 'System Event',
         timestamp: nowIso,
-        notes: `Electronic waybill & proprietary NINECARGO barcode ${trackingNumber} created (${quote.serviceName}, HS ${hsCode}).`,
+        notes: `Order ${orderReference} & barcode ${trackingNumber} created (${quote.serviceName}, HS ${hsCode}).`,
         handler: user.fullName || 'Customer Portal',
         staffId: user.id,
         operatorRole: 'customer',
       },
-      ...(body.schedulePickup
+      ...(shouldSchedulePickup
         ? [
             {
-              id: `ev_${crypto.randomUUID().slice(0, 8)}`,
+              id: crypto.randomUUID(),
               shipmentId,
               trackingNumber,
               status: 'Collection scheduled' as ShipmentStatus,
@@ -758,21 +1031,24 @@ function createShipmentFromPayload(
     customerName: user.companyName || user.fullName,
     customerEmail: user.email,
     amountUsd: quote.totalUsd,
+    currency: quote.currency,
     breakdown: {
       baseFreightUsd: quote.baseFreightUsd,
       fuelSurchargeUsd: quote.fuelSurchargeUsd,
+      handlingFeeUsd: quote.handlingFeeUsd,
       customsBrokerageUsd: quote.customsBrokerageUsd,
       insuranceUsd: quote.insuranceUsd,
+      taxesUsd: quote.taxesUsd,
       discountUsd: quote.businessDiscountUsd,
     },
     status: 'unpaid',
-    paymentMode: 'Pending Checkout',
+    paymentMode: 'Pending Payment',
     issuedAt: nowIso,
   });
 
-  if (body.schedulePickup) {
-    s.pickups.unshift({
-      id: `pk_${crypto.randomUUID().slice(0, 8)}`,
+  if (shouldSchedulePickup) {
+    const pickup = {
+      id: crypto.randomUUID(),
       pickupCode: `PKP-${crypto.randomInt(1000, 9999)}`,
       customerId: user.id,
       shipmentId,
@@ -785,20 +1061,21 @@ function createShipmentFromPayload(
       timeWindow: sanitizeText(body.pickupWindow, 40) || '09:00 – 13:00 Local',
       packageCount: quantity,
       totalWeightKg: quote.actualWeightKg,
-      status: 'scheduled',
+      status: 'scheduled' as const,
       createdAt: nowIso,
-    });
+    };
+    s.pickups.unshift(pickup);
+    await syncPickupToSupabase(pickup);
   }
 
-  s.notifications.unshift({
-    id: `ntf_${crypto.randomUUID().slice(0, 8)}`,
+  await dispatchTransactionalNotification({
     userId: user.id,
-    channel: 'in_app',
-    title: `Parcel Label Ready: ${trackingNumber}`,
-    body: `${senderCity} (${senderCountry}) → ${recipientCity} (${recipientCountry}) routed via ${originFacilityCode} → ${destinationFacilityCode}.`,
+    email: senderEmail,
+    phone: senderPhone,
+    prefs: user.notificationPrefs,
+    subject: `Parcel Label Ready: ${trackingNumber} (${orderReference})`,
+    body: `${senderCity} (${senderCountry}) → ${recipientCity} (${recipientCountry}) routed via ${originFacilityCode} → ${destinationFacilityCode}. Total ${quote.currency} ${quote.totalUsd.toFixed(2)}.`,
     trackingNumber,
-    read: false,
-    createdAt: nowIso,
   });
 
   store.addAudit({
@@ -807,23 +1084,32 @@ function createShipmentFromPayload(
     actorRole: user.role,
     action: 'SHIPMENT_CREATED',
     target: trackingNumber,
-    details: `${quote.serviceName} · ${quote.chargeableWeightKg} kg · $${quote.totalUsd}`,
+    details: `${orderReference} · ${quote.serviceName} · ${quote.chargeableWeightKg} kg · ${quote.currency} ${quote.totalUsd}`,
     ip,
   });
 
   return { shipment };
 }
 
-app.post('/api/shipments', requireAuth, rateLimit('create_shipment', 30, 60_000), async (req: AuthenticatedRequest, res) => {
+app.post('/api/shipments', requireAuth, requirePersistenceAvailable, rateLimit('create_shipment', 30, 60_000), async (req: AuthenticatedRequest, res) => {
   const s = store.getState();
   const user = s.users.find((u) => u.id === req.authUser!.sub);
   if (!user) {
     res.status(404).json({ error: 'User not found.' });
     return;
   }
-  const result = createShipmentFromPayload(req.body || {}, user, req.ip || 'unknown');
+  const idempotencyKey = sanitizeText(req.header('Idempotency-Key') || req.body?.idempotencyKey, 120) || undefined;
+  const result = await createShipmentFromPayload(req.body || {}, user, req.ip || 'unknown', { idempotencyKey });
   if (result.error || !result.shipment) {
     res.status(400).json({ error: result.error || 'Unable to create shipment.' });
+    return;
+  }
+  if (result.duplicate) {
+    res.status(200).json({
+      shipment: result.shipment,
+      dataSource: result.shipment.dataSource || 'local_demo_store',
+      idempotentReplay: true,
+    });
     return;
   }
   const dataSource = await syncCreatedShipmentToSupabase(result.shipment);
@@ -831,7 +1117,7 @@ app.post('/api/shipments', requireAuth, rateLimit('create_shipment', 30, 60_000)
   res.status(201).json({ shipment: result.shipment, dataSource });
 });
 
-app.post('/api/shipments/bulk', requireAuth, rateLimit('bulk_shipment', 10, 60_000), async (req: AuthenticatedRequest, res) => {
+app.post('/api/shipments/bulk', requireAuth, requirePersistenceAvailable, rateLimit('bulk_shipment', 10, 60_000), async (req: AuthenticatedRequest, res) => {
   const s = store.getState();
   const user = s.users.find((u) => u.id === req.authUser!.sub);
   if (!user) {
@@ -846,7 +1132,9 @@ app.post('/api/shipments/bulk', requireAuth, rateLimit('bulk_shipment', 10, 60_0
   const created: ShipmentRecord[] = [];
   const errors: Array<{ rowIndex: number; error: string }> = [];
   for (let idx = 0; idx < rows.length; idx++) {
-    const out = createShipmentFromPayload(rows[idx] as Record<string, unknown>, user, req.ip || 'unknown');
+    const out = await createShipmentFromPayload(rows[idx] as Record<string, unknown>, user, req.ip || 'unknown', {
+      skipTermsCheck: Boolean(req.body?.termsAccepted),
+    });
     if (out.shipment) {
       out.shipment.dataSource = await syncCreatedShipmentToSupabase(out.shipment);
       created.push(out.shipment);
@@ -857,65 +1145,150 @@ app.post('/api/shipments/bulk', requireAuth, rateLimit('bulk_shipment', 10, 60_0
   res.status(201).json({ created, errors });
 });
 
-app.get('/api/invoices', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/invoices', requireAuth, requirePersistenceAvailable, (req: AuthenticatedRequest, res) => {
   const s = store.getState();
   const auth = req.authUser!;
-  const invoices = isStaffRole(auth.role)
+  if (auth.role === 'delivery_driver' || auth.role === 'collection_courier') {
+    res.status(403).json({ error: 'Field drivers and collection couriers cannot access billing invoices.' });
+    return;
+  }
+  const invoices = isPortalAdminRole(auth.role)
     ? s.invoices
     : s.invoices.filter((inv) => inv.customerId === auth.sub);
   res.json({ invoices });
 });
 
-app.post('/api/invoices/:id/pay', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/invoices/:id/pay', requireAuth, (_req: AuthenticatedRequest, res) => {
+  res.status(410).json({
+    error:
+      'Direct instant invoice settlement is disabled. Use POST /api/payments/checkout for verified payment gateway processing or corporate wire reconciliation.',
+  });
+});
+
+app.post('/api/payments/checkout', requireAuth, requirePersistenceAvailable, rateLimit('payments', 15, 60_000), async (req: AuthenticatedRequest, res) => {
   const s = store.getState();
-  const invoice = s.invoices.find((i) => i.id === req.params.id);
+  const invoiceId = sanitizeText(req.body?.invoiceId, 80);
+  const invoice = s.invoices.find((i) => i.id === invoiceId);
   if (!invoice) {
     res.status(404).json({ error: 'Invoice not found.' });
     return;
   }
-  if (invoice.customerId !== req.authUser!.sub && !isStaffRole(req.authUser!.role)) {
-    res.status(403).json({ error: 'Access denied.' });
+  if (invoice.customerId !== req.authUser!.sub && !['super_admin', 'finance_officer'].includes(req.authUser!.role)) {
+    res.status(403).json({ error: 'Access denied for this invoice.' });
     return;
   }
-  if (invoice.status === 'paid') {
-    res.json({ invoice });
-    return;
-  }
-  const nowIso = new Date().toISOString();
-  invoice.status = 'paid';
-  invoice.paidAt = nowIso;
-  invoice.paymentMode = process.env.STRIPE_SECRET_KEY?.trim()
-    ? 'Stripe Verified Checkout'
-    : 'Demo Card Checkout (Stripe Not Configured)';
 
-  s.notifications.unshift({
-    id: `ntf_${crypto.randomUUID().slice(0, 8)}`,
-    userId: invoice.customerId,
-    channel: 'email',
-    title: `Payment Confirmed: ${invoice.invoiceNumber}`,
-    body: `Payment of $${invoice.amountUsd.toFixed(2)} received for tracking ${invoice.trackingNumber}.`,
-    trackingNumber: invoice.trackingNumber,
-    read: false,
-    createdAt: nowIso,
+  const shipment = s.shipments.find((sh) => sh.id === invoice.shipmentId);
+  const originUrl = req.headers.origin || CANONICAL_ORIGIN;
+  const idempotencyKey = sanitizeText(req.header('Idempotency-Key') || req.body?.idempotencyKey, 120) || undefined;
+
+  const outcome = await createPaymentCheckoutSession({
+    invoice,
+    shipment,
+    originUrl,
+    idempotencyKey,
   });
+
+  if (!outcome.ok) {
+    res.status(outcome.statusCode).json({ error: outcome.error });
+    return;
+  }
 
   store.addAudit({
     actorId: req.authUser!.sub,
     actorEmail: req.authUser!.email,
     actorRole: req.authUser!.role,
-    action: 'INVOICE_PAID',
+    action: 'PAYMENT_CHECKOUT_INITIALIZED',
     target: invoice.invoiceNumber,
-    details: `$${invoice.amountUsd.toFixed(2)} (${invoice.paymentMode})`,
+    details: `Session ${outcome.sessionId} for ${invoice.currency || 'USD'} ${invoice.amountUsd.toFixed(2)}`,
     ip: req.ip || 'unknown',
   });
 
-  res.json({ invoice });
+  res.json({
+    checkoutUrl: outcome.checkoutUrl,
+    sessionId: outcome.sessionId,
+    payment: outcome.payment,
+    invoice,
+  });
 });
 
-app.get('/api/pickups', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/webhooks/payments/:provider', async (req, res) => {
+  const rawReq = req as RequestWithRawBody;
+  const rawBuf = rawReq.rawBodyBuffer || Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+  const provider = sanitizeText(req.params.provider, 30).toLowerCase();
+  const signatureHeader = req.header('stripe-signature') || undefined;
+
+  const outcome = await processVerifiedPaymentWebhook({
+    provider,
+    rawBody: rawBuf,
+    signatureHeader,
+  });
+
+  if (outcome.ok && outcome.invoice && outcome.invoice.status === 'paid' && !outcome.duplicate) {
+    await dispatchTransactionalNotification({
+      userId: outcome.invoice.customerId,
+      email: outcome.invoice.customerEmail,
+      subject: `Payment Verified: ${outcome.invoice.invoiceNumber}`,
+      body: `Verified payment of ${outcome.invoice.currency || 'USD'} ${outcome.invoice.amountUsd.toFixed(2)} received for tracking ${outcome.invoice.trackingNumber}.`,
+      trackingNumber: outcome.invoice.trackingNumber,
+    });
+  }
+
+  res.status(outcome.statusCode).json({ ok: outcome.ok, message: outcome.message, duplicate: outcome.duplicate });
+});
+
+app.post(
+  '/api/admin/invoices/:id/settle-offline',
+  requireAuth,
+  requirePersistenceAvailable,
+  requireRoles(['super_admin', 'finance_officer']),
+  async (req: AuthenticatedRequest, res) => {
+    const s = store.getState();
+    const invoice = s.invoices.find((i) => i.id === req.params.id);
+    if (!invoice) {
+      res.status(404).json({ error: 'Invoice not found.' });
+      return;
+    }
+    if (invoice.status === 'paid') {
+      res.status(400).json({ error: 'Invoice is already marked paid.' });
+      return;
+    }
+    const method = req.body?.method === 'net30' ? 'net30' : 'wire';
+    const reference = sanitizeText(req.body?.reference, 80);
+    const out = await recordOfflineSettlement({
+      invoice,
+      settlementMethod: method,
+      reference,
+      actorId: req.authUser!.sub,
+      actorEmail: req.authUser!.email,
+    });
+    if (!out.ok) {
+      res.status(400).json({ error: out.error });
+      return;
+    }
+    await dispatchTransactionalNotification({
+      userId: invoice.customerId,
+      email: invoice.customerEmail,
+      subject: `Corporate Payment Reconciled: ${invoice.invoiceNumber}`,
+      body: `${invoice.paymentMode} verified for shipment ${invoice.trackingNumber}.`,
+      trackingNumber: invoice.trackingNumber,
+    });
+    res.json({ invoice: out.invoice });
+  }
+);
+
+app.get('/api/pickups', requireAuth, requirePersistenceAvailable, (req: AuthenticatedRequest, res) => {
   const s = store.getState();
   const auth = req.authUser!;
-  const pickups = isStaffRole(auth.role)
+  if (auth.role === 'collection_courier') {
+    res.json({ pickups: s.pickups.filter((p) => p.assignedCourierId === auth.sub) });
+    return;
+  }
+  if (auth.role === 'delivery_driver') {
+    res.status(403).json({ error: 'Delivery drivers do not access origin collection pickups.' });
+    return;
+  }
+  const pickups = isPortalAdminRole(auth.role)
     ? s.pickups
     : s.pickups.filter((p) => p.customerId === auth.sub);
   res.json({ pickups });
@@ -1103,17 +1476,21 @@ app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest,
 // INTERNAL COURIER PORTALS & BARCODE SCANNING (RBAC ENFORCED)
 // ============================================================================
 
-app.get('/api/admin/overview', requireAuth, requireRoles(STAFF_ROLES), (_req, res) => {
+app.get('/api/admin/overview', requireAuth, requirePersistenceAvailable, requireRoles(PORTAL_ADMIN_ROLES), (_req, res) => {
   const s = store.getState();
   const totalRevenueUsd = s.invoices
     .filter((i) => i.status === 'paid')
     .reduce((sum, i) => sum + i.amountUsd, 0);
   const outstandingUsd = s.invoices
-    .filter((i) => i.status === 'unpaid')
+    .filter((i) => i.status === 'unpaid' || i.status === 'pending')
     .reduce((sum, i) => sum + i.amountUsd, 0);
 
   const drivers = s.users
     .filter((u) => u.role === 'delivery_driver')
+    .map((u) => ({ id: u.id, fullName: u.fullName, email: u.email, facilityCode: u.assignedFacilityCode }));
+
+  const couriers = s.users
+    .filter((u) => u.role === 'collection_courier')
     .map((u) => ({ id: u.id, fullName: u.fullName, email: u.email, facilityCode: u.assignedFacilityCode }));
 
   const staffMembers = s.users
@@ -1131,7 +1508,7 @@ app.get('/api/admin/overview', requireAuth, requireRoles(STAFF_ROLES), (_req, re
     facilityParcelCounts[fac.code] = 0;
   }
   for (const sh of s.shipments) {
-    if (sh.status === 'Delivered') continue;
+    if (sh.status === 'Delivered' || sh.status === 'Cancelled') continue;
     const activeCode = sh.currentFacilityCode || sh.originFacilityCode;
     if (activeCode) {
       facilityParcelCounts[activeCode] = (facilityParcelCounts[activeCode] || 0) + 1;
@@ -1141,7 +1518,7 @@ app.get('/api/admin/overview', requireAuth, requireRoles(STAFF_ROLES), (_req, re
   res.json({
     metrics: {
       totalShipments: s.shipments.length,
-      inTransitCount: s.shipments.filter((sh) => sh.status !== 'Delivered').length,
+      inTransitCount: s.shipments.filter((sh) => sh.status !== 'Delivered' && sh.status !== 'Cancelled').length,
       deliveredCount: s.shipments.filter((sh) => sh.status === 'Delivered').length,
       totalCustomers: s.users.filter((u) => u.role === 'customer').length,
       activeFacilities: s.facilities.filter((f) => f.active).length,
@@ -1152,21 +1529,26 @@ app.get('/api/admin/overview', requireAuth, requireRoles(STAFF_ROLES), (_req, re
     },
     facilities: s.facilities,
     drivers,
+    couriers,
     staffMembers,
     facilityTransfers: s.facilityTransfers.slice(0, 80),
+    cargoManifests: s.cargoManifests.slice(0, 50),
     facilityParcelCounts,
     rates: s.rateConfigs,
     zones: s.zoneConfigs,
     complianceRule: s.complianceRule,
     integrations: getIntegrationsStatus(),
+    paymentProvider: getPaymentProviderConfig(),
+    notificationProvider: getNotificationProviderStatus(),
     supabase: getSupabaseConfigStatus(),
   });
 });
 
-// Dedicated Driver Delivery App assignment feed
+// Dedicated Driver Delivery App assignment feed (strictly scoped to assigned user)
 app.get(
   '/api/driver/assignments',
   requireAuth,
+  requirePersistenceAvailable,
   requireRoles(['delivery_driver', 'collection_courier', 'operations_admin', 'super_admin']),
   (req: AuthenticatedRequest, res) => {
     const s = store.getState();
@@ -1179,16 +1561,27 @@ app.get(
       'Delivered',
     ];
 
-    const deliveries = s.shipments.filter((sh) => {
-      if (auth.role === 'super_admin' || auth.role === 'operations_admin') {
-        return finalMileStages.includes(sh.status) || Boolean(sh.assignedDriverId);
-      }
-      if (sh.assignedDriverId) {
-        return sh.assignedDriverId === auth.sub;
-      }
-      return finalMileStages.includes(sh.status);
-    });
+    if (auth.role === 'delivery_driver') {
+      res.json({
+        deliveries: s.shipments.filter((sh) => sh.assignedDriverId === auth.sub),
+        pickups: [],
+      });
+      return;
+    }
 
+    if (auth.role === 'collection_courier') {
+      const assignedPickups = s.pickups.filter((p) => p.assignedCourierId === auth.sub);
+      const assignedShipmentIds = new Set(assignedPickups.map((p) => p.shipmentId).filter(Boolean));
+      res.json({
+        deliveries: s.shipments.filter((sh) => assignedShipmentIds.has(sh.id)),
+        pickups: assignedPickups,
+      });
+      return;
+    }
+
+    const deliveries = s.shipments.filter(
+      (sh) => finalMileStages.includes(sh.status) || Boolean(sh.assignedDriverId)
+    );
     const pickups = s.pickups.filter((p) => p.status === 'scheduled' || p.status === 'assigned');
 
     res.json({
@@ -1309,10 +1702,11 @@ app.post(
   }
 );
 
-// Barcode / QR / Camera Scan endpoint enforcing role-specific lifecycle permissions & immutable history
+// Barcode / QR / Camera Scan endpoint enforcing role-specific permissions, driver/courier scoping, state machine & POD
 app.post(
   '/api/staff/scan',
   requireAuth,
+  requirePersistenceAvailable,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'collection_courier', 'delivery_driver']),
   async (req: AuthenticatedRequest, res) => {
     const s = store.getState();
@@ -1325,11 +1719,39 @@ app.post(
 
     const nextStatus = sanitizeText(req.body?.status, 60) as ShipmentStatus;
     const allowedStatuses = ROLE_ALLOWED_SCAN_STATUSES[auth.role] || [];
-    if (!SHIPMENT_STATUSES.includes(nextStatus) || !allowedStatuses.includes(nextStatus)) {
+    if (!ALL_SHIPMENT_STATUSES.includes(nextStatus) || !allowedStatuses.includes(nextStatus)) {
       res.status(403).json({
-        error: `Role "${auth.role}" is not permitted to scan status "${nextStatus}". Allowed: ${allowedStatuses.join(', ')}`,
+        error: `Role "${auth.role}" is not permitted to scan status "${nextStatus}".`,
       });
       return;
+    }
+
+    const found = await findShipmentByTrackingOrPayload(rawCode);
+    const targetShipment = found.shipment;
+    if (!targetShipment) {
+      res.status(404).json({ error: `Barcode / tracking reference not found: ${rawCode}` });
+      return;
+    }
+
+    // Least-privilege assignment check for field drivers & collection couriers
+    if (auth.role === 'delivery_driver' && targetShipment.assignedDriverId !== auth.sub) {
+      res.status(403).json({
+        error: 'Drivers can only scan or update shipments explicitly assigned to their route.',
+      });
+      return;
+    }
+    if (auth.role === 'collection_courier') {
+      const assignedPickup = s.pickups.find(
+        (p) =>
+          p.assignedCourierId === auth.sub &&
+          (p.shipmentId === targetShipment.id || p.trackingNumber === targetShipment.trackingNumber)
+      );
+      if (!assignedPickup) {
+        res.status(403).json({
+          error: 'Collection couriers can only scan shipments linked to their assigned pickups.',
+        });
+        return;
+      }
     }
 
     const facilityCode = sanitizeText(req.body?.facilityCode, 20).toUpperCase();
@@ -1352,18 +1774,18 @@ app.post(
     const notes =
       sanitizeText(req.body?.notes, 400) ||
       `Scanned at ${facilityCode || 'hub'} (${nextStatus}).`;
+    const internalNotes = sanitizeText(req.body?.internalNotes, 400) || undefined;
     const failedDeliveryReason = sanitizeText(req.body?.failedDeliveryReason, 160);
     const exceptionMessage = sanitizeText(req.body?.exceptionMessage, 240) || failedDeliveryReason;
     const actor = s.users.find((u) => u.id === auth.sub);
 
-    let assignedDriverId = sanitizeText(req.body?.assignedDriverId, 60);
+    const assignedDriverId = sanitizeText(req.body?.assignedDriverId, 60);
     let assignedDriverName = sanitizeText(req.body?.assignedDriverName, 100);
-    if (nextStatus === 'Assigned to delivery driver' && assignedDriverId) {
+    if ((nextStatus === 'Assigned to delivery driver' || nextStatus === 'Courier Assigned') && assignedDriverId) {
       const driver = s.users.find((u) => u.id === assignedDriverId);
       if (driver) assignedDriverName = driver.fullName;
     }
 
-    // Validate optional base64 POD signature & optional POD photo preview/storage path
     let signatureDataUrl: string | undefined;
     if (
       typeof req.body?.signatureDataUrl === 'string' &&
@@ -1381,14 +1803,33 @@ app.post(
       photoPreviewUrl = req.body.photoPreviewUrl;
     }
     const photoStoragePath = sanitizeText(req.body?.photoStoragePath, 240) || undefined;
+    const signedBy = sanitizeText(req.body?.signedBy, 100) || undefined;
+
+    if (nextStatus === 'Delivered') {
+      const hasEvidence = Boolean(
+        signatureDataUrl ||
+          photoPreviewUrl ||
+          photoStoragePath ||
+          targetShipment.deliveryPreferences?.safeDropAllowed
+      );
+      if (!signedBy || signedBy.length < 2 || !hasEvidence) {
+        res.status(400).json({
+          error:
+            'Proof of Delivery requires recipient name (signedBy) and signature or delivery photo evidence (unless safe-drop is authorized).',
+        });
+        return;
+      }
+    }
 
     const outcome = await appendImmutableScanEvent({
-      trackingNumber: rawCode,
+      shipmentId: targetShipment.id,
+      trackingNumber: targetShipment.trackingNumber,
       status: nextStatus,
       facilityCode: facilityCode || undefined,
       locationOverride: sanitizeText(req.body?.location, 120) || undefined,
       scanMethod,
       notes,
+      internalNotes,
       handlerName: actor?.fullName || auth.email,
       staffId: auth.sub,
       operatorRole: auth.role,
@@ -1396,16 +1837,29 @@ app.post(
       failedDeliveryReason: failedDeliveryReason || undefined,
       assignedDriverId: assignedDriverId || undefined,
       assignedDriverName: assignedDriverName || undefined,
-      signedBy: sanitizeText(req.body?.signedBy, 100) || undefined,
+      signedBy,
       signatureDataUrl,
       photoStoragePath,
       photoPreviewUrl,
     });
 
     if (outcome.error || !outcome.shipment) {
-      res.status(404).json({ error: outcome.error || `Barcode / tracking reference not found: ${rawCode}` });
+      res.status(outcome.statusCode || 400).json({ error: outcome.error || 'Unable to record scan event.' });
       return;
     }
+
+    const customer = s.users.find((u) => u.id === outcome.shipment!.customerId);
+    await dispatchTransactionalNotification({
+      userId: outcome.shipment.customerId,
+      email: outcome.shipment.recipientEmail || outcome.shipment.customerEmail,
+      phone: outcome.shipment.recipientPhone,
+      prefs: customer?.notificationPrefs,
+      subject: `${nextStatus}: ${outcome.shipment.trackingNumber}`,
+      body: exceptionMessage
+        ? `Delivery/customs alert at ${outcome.shipment.currentLocation}: ${exceptionMessage}`
+        : `${notes} (${outcome.shipment.currentLocation})`,
+      trackingNumber: outcome.shipment.trackingNumber,
+    });
 
     store.addAudit({
       actorId: auth.sub,
@@ -1427,19 +1881,43 @@ app.post(
 app.patch(
   '/api/admin/shipments/:id/status',
   requireAuth,
+  requirePersistenceAvailable,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'collection_courier', 'delivery_driver']),
   async (req: AuthenticatedRequest, res) => {
     const s = store.getState();
+    const auth = req.authUser!;
     const nextStatus = sanitizeText(req.body?.status, 60) as ShipmentStatus;
-    const allowed = ROLE_ALLOWED_SCAN_STATUSES[req.authUser!.role] || [];
-    if (!SHIPMENT_STATUSES.includes(nextStatus) || !allowed.includes(nextStatus)) {
-      res.status(403).json({ error: `Role "${req.authUser!.role}" cannot set status "${nextStatus}".` });
+    const allowed = ROLE_ALLOWED_SCAN_STATUSES[auth.role] || [];
+    if (!ALL_SHIPMENT_STATUSES.includes(nextStatus) || !allowed.includes(nextStatus)) {
+      res.status(403).json({ error: `Role "${auth.role}" cannot set status "${nextStatus}".` });
       return;
     }
 
     const shipmentRef = s.shipments.find((sh) => sh.id === req.params.id);
+    if (!shipmentRef) {
+      res.status(404).json({ error: 'Shipment not found.' });
+      return;
+    }
+
+    if (auth.role === 'delivery_driver' && shipmentRef.assignedDriverId !== auth.sub) {
+      res.status(403).json({ error: 'Drivers can only update status for their own assigned shipments.' });
+      return;
+    }
+    if (auth.role === 'collection_courier') {
+      const assignedPickup = s.pickups.find(
+        (p) =>
+          p.assignedCourierId === auth.sub &&
+          (p.shipmentId === shipmentRef.id || p.trackingNumber === shipmentRef.trackingNumber)
+      );
+      if (!assignedPickup) {
+        res.status(403).json({ error: 'Collection couriers can only update shipments linked to their assigned pickups.' });
+        return;
+      }
+    }
+
     const facilityCode = sanitizeText(req.body?.facilityCode, 20).toUpperCase();
     const notes = sanitizeText(req.body?.notes, 400) || `Status updated to ${nextStatus}.`;
+    const internalNotes = sanitizeText(req.body?.internalNotes, 400) || undefined;
     const failedDeliveryReason = sanitizeText(req.body?.failedDeliveryReason, 160);
     const exceptionMessage = sanitizeText(req.body?.exceptionMessage, 240) || failedDeliveryReason;
 
@@ -1460,37 +1938,56 @@ app.patch(
       photoPreviewUrl = req.body.photoPreviewUrl;
     }
     const photoStoragePath = sanitizeText(req.body?.photoStoragePath, 240) || undefined;
-    const actor = s.users.find((u) => u.id === req.authUser!.sub);
+    const signedBy = sanitizeText(req.body?.signedBy, 100) || undefined;
+
+    if (nextStatus === 'Delivered') {
+      const hasEvidence = Boolean(
+        signatureDataUrl ||
+          photoPreviewUrl ||
+          photoStoragePath ||
+          shipmentRef.deliveryPreferences?.safeDropAllowed
+      );
+      if (!signedBy || signedBy.length < 2 || !hasEvidence) {
+        res.status(400).json({
+          error:
+            'Proof of Delivery requires recipient name (signedBy) and signature or delivery photo evidence (unless safe-drop is authorized).',
+        });
+        return;
+      }
+    }
+
+    const actor = s.users.find((u) => u.id === auth.sub);
 
     const outcome = await appendImmutableScanEvent({
       shipmentId: req.params.id,
-      trackingNumber: shipmentRef?.trackingNumber || req.params.id,
+      trackingNumber: shipmentRef.trackingNumber,
       status: nextStatus,
       facilityCode: facilityCode || undefined,
       locationOverride: sanitizeText(req.body?.location, 120) || undefined,
       scanMethod: nextStatus === 'Delivered' ? 'POD Signature' : 'Barcode Scan',
       notes,
-      handlerName: actor?.fullName || req.authUser!.email,
-      staffId: req.authUser!.sub,
-      operatorRole: req.authUser!.role,
+      internalNotes,
+      handlerName: actor?.fullName || auth.email,
+      staffId: auth.sub,
+      operatorRole: auth.role,
       exceptionMessage: exceptionMessage || undefined,
       failedDeliveryReason: failedDeliveryReason || undefined,
       assignedDriverName: sanitizeText(req.body?.assignedDriverName, 100) || undefined,
-      signedBy: sanitizeText(req.body?.signedBy, 100) || undefined,
+      signedBy,
       signatureDataUrl,
       photoStoragePath,
       photoPreviewUrl,
     });
 
     if (outcome.error || !outcome.shipment) {
-      res.status(404).json({ error: outcome.error || 'Shipment not found.' });
+      res.status(outcome.statusCode || 400).json({ error: outcome.error || 'Unable to update shipment status.' });
       return;
     }
 
     store.addAudit({
-      actorId: req.authUser!.sub,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
+      actorId: auth.sub,
+      actorEmail: auth.email,
+      actorRole: auth.role,
       action: 'SHIPMENT_STATUS_UPDATED',
       target: outcome.shipment.trackingNumber,
       details: `${nextStatus} @ ${facilityCode || outcome.shipment.currentLocation}`,
@@ -1608,12 +2105,17 @@ app.post(
 app.delete(
   '/api/driver/gps-checkin/:trackingNumber',
   requireAuth,
+  requirePersistenceAvailable,
   requireRoles(['delivery_driver', 'collection_courier', 'operations_admin', 'super_admin']),
   async (req: AuthenticatedRequest, res) => {
     const trackingNumber = sanitizeText(req.params.trackingNumber, 40).toUpperCase();
-    const cleared = await clearDriverGpsLocation(trackingNumber);
-    if (!cleared) {
-      res.status(404).json({ error: 'Shipment not found.' });
+    const out = await clearDriverGpsLocation({
+      trackingNumber,
+      actorId: req.authUser!.sub,
+      actorRole: req.authUser!.role,
+    });
+    if (!out.ok) {
+      res.status(out.error?.includes('assigned driver') ? 403 : 404).json({ error: out.error || 'Shipment not found.' });
       return;
     }
     store.addAudit({
@@ -1793,33 +2295,147 @@ app.patch(
 app.patch(
   '/api/admin/pickups/:id',
   requireAuth,
+  requirePersistenceAvailable,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'collection_courier']),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const s = store.getState();
     const pickup = s.pickups.find((p) => p.id === req.params.id);
     if (!pickup) {
       res.status(404).json({ error: 'Pickup request not found.' });
       return;
     }
+    if (req.authUser!.role === 'collection_courier' && pickup.assignedCourierId !== req.authUser!.sub) {
+      res.status(403).json({ error: 'Collection couriers can only update pickups assigned to them.' });
+      return;
+    }
     const status = sanitizeText(req.body?.status, 30);
-    if (!['scheduled', 'assigned', 'collected', 'completed', 'cancelled'].includes(status)) {
+    if (status && !['scheduled', 'assigned', 'collected', 'completed', 'cancelled'].includes(status)) {
       res.status(400).json({ error: 'Invalid pickup status.' });
       return;
     }
-    pickup.status = status as typeof pickup.status;
-    if (req.body?.assignedCourierName) {
+    if (status) {
+      pickup.status = status as typeof pickup.status;
+    }
+    if (req.body?.assignedCourierId !== undefined && req.authUser!.role !== 'collection_courier') {
+      const courierId = sanitizeText(req.body.assignedCourierId, 64);
+      const courier = s.users.find((u) => u.id === courierId && u.role === 'collection_courier');
+      if (courier) {
+        pickup.assignedCourierId = courier.id;
+        pickup.assignedCourierName = courier.fullName;
+        if (pickup.status === 'scheduled') pickup.status = 'assigned';
+      } else if (!courierId) {
+        pickup.assignedCourierId = undefined;
+        pickup.assignedCourierName = undefined;
+      }
+    } else if (req.body?.assignedCourierName) {
       pickup.assignedCourierName = sanitizeText(req.body.assignedCourierName, 80);
     }
+    await syncPickupToSupabase(pickup);
     store.addAudit({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
       action: 'PICKUP_UPDATED',
       target: pickup.pickupCode,
-      details: `Pickup status set to ${status}`,
+      details: `Pickup status ${pickup.status}${pickup.assignedCourierName ? ` · Courier ${pickup.assignedCourierName}` : ''}`,
       ip: req.ip || 'unknown',
     });
     res.json({ pickup });
+  }
+);
+
+// Linehaul Cargo Manifests (Air Cargo / Ocean Freight / Road Linehaul)
+app.get(
+  '/api/admin/manifests',
+  requireAuth,
+  requirePersistenceAvailable,
+  requireRoles(PORTAL_ADMIN_ROLES),
+  (_req, res) => {
+    res.json({ manifests: store.getState().cargoManifests });
+  }
+);
+
+app.post(
+  '/api/admin/manifests',
+  requireAuth,
+  requirePersistenceAvailable,
+  requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
+  async (req: AuthenticatedRequest, res) => {
+    const s = store.getState();
+    const transportMode = (['air_cargo', 'ocean_freight', 'road_linehaul'].includes(String(req.body?.transportMode))
+      ? String(req.body.transportMode)
+      : 'air_cargo') as CargoManifestRecord['transportMode'];
+    const carrierPartner = sanitizeText(req.body?.carrierPartner, 120);
+    const vesselOrFlightRef = sanitizeText(req.body?.vesselOrFlightRef, 60);
+    const originFacilityCode = sanitizeText(req.body?.originFacilityCode, 20).toUpperCase();
+    const destinationFacilityCode = sanitizeText(req.body?.destinationFacilityCode, 20).toUpperCase();
+    const trackingNumbers = Array.isArray(req.body?.trackingNumbers)
+      ? req.body.trackingNumbers.map((t: unknown) => sanitizeText(t, 40).toUpperCase()).filter(Boolean)
+      : [];
+
+    if (!carrierPartner || !vesselOrFlightRef || !originFacilityCode || !destinationFacilityCode) {
+      res.status(400).json({ error: 'Carrier partner, flight/vessel reference, and origin/destination facilities are required.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = s.users.find((u) => u.id === req.authUser!.sub);
+    const manifest: CargoManifestRecord = {
+      id: crypto.randomUUID(),
+      manifestCode: `MNF-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      transportMode,
+      carrierPartner,
+      vesselOrFlightRef,
+      originFacilityCode,
+      destinationFacilityCode,
+      departureAt: sanitizeText(req.body?.departureAt, 40) || nowIso,
+      estimatedArrivalAt: sanitizeText(req.body?.estimatedArrivalAt, 40) || addDaysIso(2),
+      trackingNumbers,
+      status: 'staged',
+      createdById: req.authUser!.sub,
+      createdByName: actor?.fullName || req.authUser!.email,
+      notes: sanitizeText(req.body?.notes, 300) || undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    s.cargoManifests.unshift(manifest);
+    await syncManifestToSupabase(manifest);
+    store.addAudit({
+      actorId: req.authUser!.sub,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'CARGO_MANIFEST_CREATED',
+      target: manifest.manifestCode,
+      details: `${transportMode} · ${carrierPartner} (${vesselOrFlightRef}) · ${trackingNumbers.length} parcels`,
+      ip: req.ip || 'unknown',
+    });
+    res.status(201).json({ manifest });
+  }
+);
+
+app.patch(
+  '/api/admin/manifests/:id',
+  requireAuth,
+  requirePersistenceAvailable,
+  requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
+  async (req: AuthenticatedRequest, res) => {
+    const s = store.getState();
+    const manifest = s.cargoManifests.find((m) => m.id === req.params.id);
+    if (!manifest) {
+      res.status(404).json({ error: 'Cargo manifest not found.' });
+      return;
+    }
+    const status = sanitizeText(req.body?.status, 20);
+    if (!['staged', 'departed', 'arrived', 'cleared'].includes(status)) {
+      res.status(400).json({ error: 'Invalid manifest status.' });
+      return;
+    }
+    manifest.status = status as CargoManifestRecord['status'];
+    manifest.updatedAt = new Date().toISOString();
+    await syncManifestToSupabase(manifest);
+    store.save();
+    res.json({ manifest });
   }
 );
 
@@ -1956,15 +2572,16 @@ app.post(
     }
 
     const staffUser: StoredUser = {
-      id: `usr_staff_${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       email,
       passwordHash: hashPassword(password),
       fullName,
       role,
       accountType: 'business',
-      companyName: 'NINECARGO Courier Operations',
+      companyName: `${SERVER_BRAND.companyName} Courier Operations`,
       assignedFacilityCode,
       negotiatedDiscountPct: 0,
+      emailVerified: true,
       notificationPrefs: { email: true, sms: false, inApp: true },
       createdAt: new Date().toISOString(),
     };
@@ -2028,7 +2645,7 @@ app.get(
 // VITE DEV MIDDLEWARE / PRODUCTION STATIC HOSTING
 // ============================================================================
 
-async function startServer() {
+export async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -2043,12 +2660,14 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NINECARGO Courier Platform (https://ninecargo.com) listening on port ${PORT}`);
+  return app.listen(PORT, '0.0.0.0', () => {
+    console.log(`${SERVER_BRAND.companyName} Courier Platform (${CANONICAL_ORIGIN}) listening on port ${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Server startup failed:', err);
-  process.exit(1);
-});
+if (process.env.SKIP_SERVER_LISTEN !== 'true') {
+  startServer().catch((err) => {
+    console.error('Server startup failed:', err);
+    process.exit(1);
+  });
+}

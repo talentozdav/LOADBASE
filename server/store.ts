@@ -3,11 +3,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
   AuditLogRecord,
+  CargoManifestRecord,
   ComplianceRule,
   FacilityRecord,
   FacilityTransferRecord,
   InvoiceRecord,
+  NotificationLogRecord,
   NotificationRecord,
+  PaymentAuditLogRecord,
+  PaymentRecord,
+  PaymentWebhookEventRecord,
   PickupRequestRecord,
   PublicUserProfile,
   SavedAddressRecord,
@@ -17,11 +22,36 @@ import type {
   UserRole,
   ZoneMultiplierConfig,
 } from '../src/types/logistics.ts';
-import { SHIPMENT_STATUSES } from '../src/types/logistics.ts';
-import { hashPassword } from './security.ts';
+import { ALL_SHIPMENT_STATUSES, SHIPMENT_STATUSES } from '../src/types/logistics.ts';
+import {
+  configureTokenRevocationStore,
+  constantTimeStringEqual,
+  generateOpaqueToken,
+  hashPassword,
+} from './security.ts';
 
 export interface StoredUser extends PublicUserProfile {
   passwordHash: string;
+}
+
+export interface PasswordResetTokenRecord {
+  id: string;
+  userId: string;
+  email: string;
+  tokenHash: string;
+  expiresAt: string;
+  usedAt?: string;
+  createdAt: string;
+}
+
+export interface EmailVerificationTokenRecord {
+  id: string;
+  userId: string;
+  email: string;
+  tokenHash: string;
+  expiresAt: string;
+  verifiedAt?: string;
+  createdAt: string;
 }
 
 export interface StoreState {
@@ -29,22 +59,30 @@ export interface StoreState {
   facilities: FacilityRecord[];
   shipments: ShipmentRecord[];
   facilityTransfers: FacilityTransferRecord[];
+  cargoManifests: CargoManifestRecord[];
   invoices: InvoiceRecord[];
+  payments: PaymentRecord[];
+  paymentWebhookEvents: PaymentWebhookEventRecord[];
+  paymentAuditLogs: PaymentAuditLogRecord[];
   pickups: PickupRequestRecord[];
   addresses: SavedAddressRecord[];
   tickets: SupportTicketRecord[];
   notifications: NotificationRecord[];
+  notificationLogs: NotificationLogRecord[];
   auditLogs: AuditLogRecord[];
   rateConfigs: ServiceRateConfig[];
   zoneConfigs: ZoneMultiplierConfig[];
   complianceRule: ComplianceRule;
   newsletterSubscribers: Array<{ id: string; email: string; subscribedAt: string }>;
   contactInquiries: Array<{ id: string; name: string; email: string; company?: string; message: string; createdAt: string }>;
+  revokedTokens: Array<{ jti: string; expiresAt: string }>;
+  passwordResetTokens: PasswordResetTokenRecord[];
+  emailVerificationTokens: EmailVerificationTokenRecord[];
   adminClaimed: boolean;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DATA_FILE = path.join(DATA_DIR, 'loadbaze_store.json');
+const DATA_FILE = process.env.STORE_DATA_FILE?.trim() || path.join(DATA_DIR, 'loadbaze_store.json');
 
 function createSeedState(): StoreState {
   const demoCustomerId = 'usr_demo_customer';
@@ -656,7 +694,11 @@ function createSeedState(): StoreState {
     facilities,
     shipments,
     facilityTransfers,
+    cargoManifests: [],
     invoices,
+    payments: [],
+    paymentWebhookEvents: [],
+    paymentAuditLogs: [],
     pickups: [
       {
         id: 'pk_101',
@@ -790,15 +832,40 @@ function createSeedState(): StoreState {
     complianceRule,
     newsletterSubscribers: [],
     contactInquiries: [],
+    notificationLogs: [],
+    revokedTokens: [],
+    passwordResetTokens: [],
+    emailVerificationTokens: [],
     adminClaimed: false,
   };
 }
 
 class StoreManager {
   private state: StoreState;
+  private ephemeralBootstrapToken: string | null = null;
 
   constructor() {
     this.state = this.loadFromDisk();
+    if (!this.hasAdminClaimed() && !process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim() && process.env.NODE_ENV !== 'production') {
+      this.ephemeralBootstrapToken = generateOpaqueToken(18);
+      console.warn(
+        `[BOOTSTRAP] Super-Admin is not yet claimed. One-time local setup token (use only during initial claim): ${this.ephemeralBootstrapToken}`
+      );
+    }
+    configureTokenRevocationStore({
+      isRevoked: async (jti: string) => {
+        const now = Date.now();
+        return this.state.revokedTokens.some((t) => t.jti === jti && new Date(t.expiresAt).getTime() > now);
+      },
+      markRevoked: async (jti: string, expiresAtIso: string) => {
+        const now = Date.now();
+        this.state.revokedTokens = this.state.revokedTokens.filter((t) => new Date(t.expiresAt).getTime() > now);
+        if (!this.state.revokedTokens.some((t) => t.jti === jti)) {
+          this.state.revokedTokens.push({ jti, expiresAt: expiresAtIso });
+        }
+        this.save();
+      },
+    });
   }
 
   private loadFromDisk(): StoreState {
@@ -817,7 +884,7 @@ class StoreManager {
             );
           const hasLegacyStatus = parsed.shipments.some(
             (sh) =>
-              !SHIPMENT_STATUSES.includes(sh.status) ||
+              !ALL_SHIPMENT_STATUSES.includes(sh.status) ||
               sh.recipientCountry === 'NG' ||
               sh.carrierIntegrationMode !== 'NINECARGO Courier Network'
           );
@@ -837,6 +904,14 @@ class StoreManager {
             this.persist(seed);
             return seed;
           }
+          parsed.cargoManifests = Array.isArray(parsed.cargoManifests) ? parsed.cargoManifests : [];
+          parsed.payments = Array.isArray(parsed.payments) ? parsed.payments : [];
+          parsed.paymentWebhookEvents = Array.isArray(parsed.paymentWebhookEvents) ? parsed.paymentWebhookEvents : [];
+          parsed.paymentAuditLogs = Array.isArray(parsed.paymentAuditLogs) ? parsed.paymentAuditLogs : [];
+          parsed.notificationLogs = Array.isArray(parsed.notificationLogs) ? parsed.notificationLogs : [];
+          parsed.revokedTokens = Array.isArray(parsed.revokedTokens) ? parsed.revokedTokens : [];
+          parsed.passwordResetTokens = Array.isArray(parsed.passwordResetTokens) ? parsed.passwordResetTokens : [];
+          parsed.emailVerificationTokens = Array.isArray(parsed.emailVerificationTokens) ? parsed.emailVerificationTokens : [];
           return parsed;
         }
       }
@@ -885,10 +960,43 @@ class StoreManager {
   }
 
   public hasAdminClaimed(): boolean {
-    if (process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim()) {
-      return true;
-    }
     return this.state.adminClaimed || this.state.users.some((u) => u.role === 'super_admin');
+  }
+
+  public isBootstrapConfigured(): boolean {
+    return Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim() || this.ephemeralBootstrapToken);
+  }
+
+  public verifyBootstrapSecret(supplied: string): { ok: boolean; error?: string } {
+    const cleanSupplied = supplied.trim();
+    const envPasscode = process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim();
+    if (process.env.NODE_ENV === 'production') {
+      if (!envPasscode || envPasscode.length < 12) {
+        return {
+          ok: false,
+          error: 'ADMIN_BOOTSTRAP_PASSCODE (minimum 12 characters) must be configured in production to claim the initial administrator.',
+        };
+      }
+      if (!cleanSupplied || !constantTimeStringEqual(cleanSupplied, envPasscode)) {
+        return { ok: false, error: 'Invalid administrator bootstrap passcode.' };
+      }
+      return { ok: true };
+    }
+
+    if (envPasscode) {
+      if (!cleanSupplied || !constantTimeStringEqual(cleanSupplied, envPasscode)) {
+        return { ok: false, error: 'Invalid administrator bootstrap passcode.' };
+      }
+      return { ok: true };
+    }
+
+    if (!this.ephemeralBootstrapToken) {
+      return { ok: false, error: 'Administrator bootstrap token is unavailable.' };
+    }
+    if (!cleanSupplied || !constantTimeStringEqual(cleanSupplied, this.ephemeralBootstrapToken)) {
+      return { ok: false, error: 'Invalid one-time bootstrap token. Check the server console output for the bootstrap token or set ADMIN_BOOTSTRAP_PASSCODE.' };
+    }
+    return { ok: true };
   }
 
   public getSafeRole(role: string): UserRole {
