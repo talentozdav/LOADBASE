@@ -24,11 +24,11 @@ import type {
 } from '../src/types/logistics.ts';
 import { ALL_SHIPMENT_STATUSES, SHIPMENT_STATUSES } from '../src/types/logistics.ts';
 import {
-  configureTokenRevocationStore,
   constantTimeStringEqual,
   generateOpaqueToken,
   hashPassword,
 } from './security.ts';
+import { getPersistenceMode } from './supabase.ts';
 
 export interface StoredUser extends PublicUserProfile {
   passwordHash: string;
@@ -840,32 +840,70 @@ function createSeedState(): StoreState {
   };
 }
 
-class StoreManager {
-  private state: StoreState;
-  private ephemeralBootstrapToken: string | null = null;
+function createEmptyProductionFallbackState(): StoreState {
+  const seed = createSeedState();
+  return {
+    users: [],
+    facilities: seed.facilities,
+    shipments: [],
+    facilityTransfers: [],
+    cargoManifests: [],
+    invoices: [],
+    payments: [],
+    paymentWebhookEvents: [],
+    paymentAuditLogs: [],
+    pickups: [],
+    addresses: [],
+    tickets: [],
+    notifications: [],
+    notificationLogs: [],
+    auditLogs: [],
+    rateConfigs: seed.rateConfigs,
+    zoneConfigs: seed.zoneConfigs,
+    complianceRule: seed.complianceRule,
+    newsletterSubscribers: [],
+    contactInquiries: [],
+    revokedTokens: [],
+    passwordResetTokens: [],
+    emailVerificationTokens: [],
+    adminClaimed: false,
+  };
+}
 
-  constructor() {
-    this.state = this.loadFromDisk();
-    if (!this.hasAdminClaimed() && !process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim() && process.env.NODE_ENV !== 'production') {
-      this.ephemeralBootstrapToken = generateOpaqueToken(18);
-      console.warn(
-        `[BOOTSTRAP] Super-Admin is not yet claimed. One-time local setup token (use only during initial claim): ${this.ephemeralBootstrapToken}`
-      );
+class StoreManager {
+  private state: StoreState | null = null;
+  private stateMode: string = '';
+  private ephemeralBootstrapToken: string | null = null;
+  private bootstrapAnnouncementLogged = false;
+  private localBootstrapLock = false;
+
+  private ensureState(): StoreState {
+    const mode = getPersistenceMode();
+    if (this.state && this.stateMode === mode) {
+      return this.state;
     }
-    configureTokenRevocationStore({
-      isRevoked: async (jti: string) => {
-        const now = Date.now();
-        return this.state.revokedTokens.some((t) => t.jti === jti && new Date(t.expiresAt).getTime() > now);
-      },
-      markRevoked: async (jti: string, expiresAtIso: string) => {
-        const now = Date.now();
-        this.state.revokedTokens = this.state.revokedTokens.filter((t) => new Date(t.expiresAt).getTime() > now);
-        if (!this.state.revokedTokens.some((t) => t.jti === jti)) {
-          this.state.revokedTokens.push({ jti, expiresAt: expiresAtIso });
-        }
-        this.save();
-      },
-    });
+
+    this.stateMode = mode;
+    if (mode === 'local_dev_store') {
+      this.state = this.loadFromDisk();
+      if (
+        !this.bootstrapAnnouncementLogged &&
+        !this.hasAdminClaimed() &&
+        !process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim() &&
+        process.env.NODE_ENV !== 'production'
+      ) {
+        this.ephemeralBootstrapToken = generateOpaqueToken(18);
+        this.bootstrapAnnouncementLogged = true;
+        console.warn(
+          `[BOOTSTRAP] Super-Admin is not yet claimed. One-time local setup token (use only during initial claim): ${this.ephemeralBootstrapToken}`
+        );
+      }
+      return this.state;
+    }
+
+    // Production / Supabase mode: never touch local filesystem JSON store
+    this.state = createEmptyProductionFallbackState();
+    return this.state;
   }
 
   private loadFromDisk(): StoreState {
@@ -916,7 +954,7 @@ class StoreManager {
         }
       }
     } catch (err) {
-      console.error('Failed to load store file, initializing fresh demo state:', err);
+      console.error('Failed to load local dev store file, initializing fresh dev state:', err);
     }
     const seed = createSeedState();
     this.persist(seed);
@@ -924,32 +962,39 @@ class StoreManager {
   }
 
   private persist(nextState: StoreState): void {
+    if (getPersistenceMode() !== 'local_dev_store') {
+      return;
+    }
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const targetDir = path.dirname(DATA_FILE);
+      fs.mkdirSync(targetDir, { recursive: true });
       const tmp = `${DATA_FILE}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(nextState, null, 2), 'utf8');
       fs.renameSync(tmp, DATA_FILE);
     } catch (err) {
-      console.error('Failed to persist store:', err);
+      console.error('Failed to persist local dev store:', err);
     }
   }
 
   public getState(): StoreState {
-    return this.state;
+    return this.ensureState();
   }
 
   public save(): void {
-    this.persist(this.state);
+    if (this.state && getPersistenceMode() === 'local_dev_store') {
+      this.persist(this.state);
+    }
   }
 
   public addAudit(entry: Omit<AuditLogRecord, 'id' | 'timestamp'>): void {
-    this.state.auditLogs.unshift({
+    const state = this.ensureState();
+    state.auditLogs.unshift({
       ...entry,
       id: `aud_${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
     });
-    if (this.state.auditLogs.length > 500) {
-      this.state.auditLogs = this.state.auditLogs.slice(0, 500);
+    if (state.auditLogs.length > 500) {
+      state.auditLogs = state.auditLogs.slice(0, 500);
     }
     this.save();
   }
@@ -960,17 +1005,32 @@ class StoreManager {
   }
 
   public hasAdminClaimed(): boolean {
-    return this.state.adminClaimed || this.state.users.some((u) => u.role === 'super_admin');
+    const state = this.ensureState();
+    return state.adminClaimed || state.users.some((u) => u.role === 'super_admin');
+  }
+
+  public tryAcquireLocalBootstrapLock(): boolean {
+    if (this.localBootstrapLock || this.hasAdminClaimed()) {
+      return false;
+    }
+    this.localBootstrapLock = true;
+    return true;
+  }
+
+  public releaseLocalBootstrapLock(): void {
+    this.localBootstrapLock = false;
   }
 
   public isBootstrapConfigured(): boolean {
+    this.ensureState();
     return Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim() || this.ephemeralBootstrapToken);
   }
 
   public verifyBootstrapSecret(supplied: string): { ok: boolean; error?: string } {
+    this.ensureState();
     const cleanSupplied = supplied.trim();
     const envPasscode = process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim();
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') {
       if (!envPasscode || envPasscode.length < 12) {
         return {
           ok: false,

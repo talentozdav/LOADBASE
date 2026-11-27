@@ -5,8 +5,10 @@ import type {
   PaymentRecord,
   ShipmentRecord,
 } from '../src/types/logistics.ts';
+import { getInvoiceByIdRepo } from './repo.ts';
 import { store } from './store.ts';
 import { getSupabaseAdminClient } from './supabase.ts';
+import { findShipmentByIdRepo } from './trackingRepo.ts';
 
 export type PaymentProviderName = 'stripe' | 'adyen' | 'mollie' | 'unconfigured';
 
@@ -87,15 +89,11 @@ export function verifyStripeWebhookSignature(
 }
 
 async function appendPaymentAudit(entry: Omit<PaymentAuditLogRecord, 'id' | 'timestamp'>): Promise<void> {
-  const s = store.getState();
   const record: PaymentAuditLogRecord = {
     ...entry,
     id: crypto.randomUUID(),
     timestamp: new Date().toISOString(),
   };
-  s.paymentAuditLogs.unshift(record);
-  if (s.paymentAuditLogs.length > 500) s.paymentAuditLogs.length = 500;
-  store.save();
 
   const client = getSupabaseAdminClient();
   if (client) {
@@ -110,7 +108,13 @@ async function appendPaymentAudit(entry: Omit<PaymentAuditLogRecord, 'id' | 'tim
       details: record.details,
       created_at: record.timestamp,
     });
+    return;
   }
+
+  const s = store.getState();
+  s.paymentAuditLogs.unshift(record);
+  if (s.paymentAuditLogs.length > 500) s.paymentAuditLogs.length = 500;
+  store.save();
 }
 
 export async function createPaymentCheckoutSession(params: {
@@ -136,7 +140,6 @@ export async function createPaymentCheckoutSession(params: {
     };
   }
 
-  const s = store.getState();
   if (params.invoice.status === 'paid') {
     return {
       ok: false,
@@ -145,17 +148,48 @@ export async function createPaymentCheckoutSession(params: {
     };
   }
 
+  const client = getSupabaseAdminClient();
   if (params.idempotencyKey) {
-    const existing = s.payments.find(
-      (p) => p.invoiceId === params.invoice.id && p.idempotencyKey === params.idempotencyKey
-    );
-    if (existing && existing.checkoutSessionId) {
-      return {
-        ok: true,
-        statusCode: 200,
-        sessionId: existing.checkoutSessionId,
-        payment: existing,
-      };
+    if (client) {
+      const { data: existingRow } = await client
+        .from('payments')
+        .select('*')
+        .eq('invoice_id', params.invoice.id)
+        .eq('idempotency_key', params.idempotencyKey)
+        .maybeSingle();
+      if (existingRow?.checkout_session_id) {
+        return {
+          ok: true,
+          statusCode: 200,
+          sessionId: String(existingRow.checkout_session_id),
+          payment: {
+            id: String(existingRow.id),
+            invoiceId: String(existingRow.invoice_id),
+            shipmentId: String(existingRow.shipment_id),
+            customerId: String(existingRow.customer_id),
+            provider: existingRow.provider as PaymentRecord['provider'],
+            checkoutSessionId: String(existingRow.checkout_session_id),
+            amountUsd: Number(existingRow.amount_usd),
+            currency: String(existingRow.currency),
+            status: existingRow.status as PaymentRecord['status'],
+            idempotencyKey: params.idempotencyKey,
+            createdAt: String(existingRow.created_at),
+          },
+        };
+      }
+    } else {
+      const s = store.getState();
+      const existing = s.payments.find(
+        (p) => p.invoiceId === params.invoice.id && p.idempotencyKey === params.idempotencyKey
+      );
+      if (existing && existing.checkoutSessionId) {
+        return {
+          ok: true,
+          statusCode: 200,
+          sessionId: existing.checkoutSessionId,
+          payment: existing,
+        };
+      }
     }
   }
 
@@ -233,7 +267,6 @@ export async function createPaymentCheckoutSession(params: {
     createdAt: nowIso,
   };
 
-  s.payments.unshift(paymentRecord);
   params.invoice.status = 'pending';
   params.invoice.checkoutSessionId = body.id;
   params.invoice.paymentId = paymentId;
@@ -241,9 +274,7 @@ export async function createPaymentCheckoutSession(params: {
   if (params.shipment) {
     params.shipment.paymentStatus = 'pending';
   }
-  store.save();
 
-  const client = getSupabaseAdminClient();
   if (client) {
     await client.from('payments').insert({
       id: paymentRecord.id,
@@ -257,6 +288,22 @@ export async function createPaymentCheckoutSession(params: {
       status: 'pending',
       idempotency_key: params.idempotencyKey || null,
     });
+    await client
+      .from('invoices')
+      .update({
+        status: 'pending',
+        checkout_session_id: body.id,
+        payment_id: paymentId,
+        payment_mode: params.invoice.paymentMode,
+      })
+      .eq('id', params.invoice.id);
+    if (params.shipment) {
+      await client.from('shipments').update({ payment_status: 'pending' }).eq('id', params.shipment.id);
+    }
+  } else {
+    const s = store.getState();
+    s.payments.unshift(paymentRecord);
+    store.save();
   }
 
   await appendPaymentAudit({
@@ -340,34 +387,76 @@ export async function processVerifiedPaymentWebhook(params: {
     return { ok: false, statusCode: 400, message: 'Incomplete webhook event structure.' };
   }
 
-  const s = store.getState();
-  const alreadyProcessed = s.paymentWebhookEvents.find((w) => w.eventId === event.id);
-  if (alreadyProcessed) {
-    return { ok: true, statusCode: 200, duplicate: true, message: 'Webhook event already processed.' };
+  const client = getSupabaseAdminClient();
+  if (client) {
+    const { data: existingEvent } = await client
+      .from('payment_webhook_events')
+      .select('event_id')
+      .eq('event_id', event.id)
+      .maybeSingle();
+    if (existingEvent) {
+      return { ok: true, statusCode: 200, duplicate: true, message: 'Webhook event already processed.' };
+    }
+  } else {
+    const s = store.getState();
+    const alreadyProcessed = s.paymentWebhookEvents.find((w) => w.eventId === event.id);
+    if (alreadyProcessed) {
+      return { ok: true, statusCode: 200, duplicate: true, message: 'Webhook event already processed.' };
+    }
   }
 
   const obj = event.data.object;
   const invoiceId = obj.metadata?.invoice_id || obj.client_reference_id;
-  const invoice = s.invoices.find(
-    (inv) =>
-      inv.id === invoiceId ||
-      (obj.id && inv.checkoutSessionId === obj.id)
-  );
+  let invoice: InvoiceRecord | null = null;
+  if (client) {
+    if (invoiceId) {
+      invoice = await getInvoiceByIdRepo(invoiceId);
+    }
+    if (!invoice && obj.id) {
+      const { data: bySession } = await client
+        .from('invoices')
+        .select('id')
+        .eq('checkout_session_id', obj.id)
+        .maybeSingle();
+      if (bySession?.id) {
+        invoice = await getInvoiceByIdRepo(String(bySession.id));
+      }
+    }
+  } else {
+    const s = store.getState();
+    invoice =
+      s.invoices.find(
+        (inv) => inv.id === invoiceId || (obj.id && inv.checkoutSessionId === obj.id)
+      ) || null;
+  }
 
   if (!invoice) {
-    s.paymentWebhookEvents.push({
-      eventId: event.id,
-      provider: 'stripe',
-      eventType: event.type,
-      status: 'ignored',
-      processedAt: new Date().toISOString(),
-    });
-    store.save();
+    if (client) {
+      await client.from('payment_webhook_events').insert({
+        event_id: event.id,
+        provider: 'stripe',
+        event_type: event.type,
+        status: 'ignored',
+        processed_at: new Date().toISOString(),
+      });
+    } else {
+      const s = store.getState();
+      s.paymentWebhookEvents.push({
+        eventId: event.id,
+        provider: 'stripe',
+        eventType: event.type,
+        status: 'ignored',
+        processedAt: new Date().toISOString(),
+      });
+      store.save();
+    }
     return { ok: true, statusCode: 200, message: 'Webhook acknowledged; no matching invoice.' };
   }
 
   const nowIso = new Date().toISOString();
-  const shipment = s.shipments.find((sh) => sh.id === invoice.shipmentId);
+  const shipment = client
+    ? (await findShipmentByIdRepo(invoice.shipmentId)).shipment
+    : store.getState().shipments.find((sh) => sh.id === invoice!.shipmentId) || null;
   const expectedCents = Math.round(invoice.amountUsd * 100);
   const expectedCurrency = (invoice.currency || shipment?.currency || 'USD').toLowerCase();
   const paidCents = obj.amount_total ?? obj.amount_received ?? obj.amount ?? 0;
@@ -391,14 +480,29 @@ export async function processVerifiedPaymentWebhook(params: {
         currency: expectedCurrency.toUpperCase(),
         details: `Expected ${expectedCents} ${expectedCurrency}, got ${paidCents} ${paidCurrency} (${event.id}).`,
       });
-      s.paymentWebhookEvents.push({
-        eventId: event.id,
-        provider: 'stripe',
-        eventType: event.type,
-        status: 'failed',
-        processedAt: nowIso,
-      });
-      store.save();
+      if (client) {
+        await client.from('payment_webhook_events').insert({
+          event_id: event.id,
+          provider: 'stripe',
+          event_type: event.type,
+          status: 'failed',
+          processed_at: nowIso,
+        });
+        await client.from('invoices').update({ status: 'failed' }).eq('id', invoice.id);
+        if (shipment) {
+          await client.from('shipments').update({ payment_status: 'failed' }).eq('id', shipment.id);
+        }
+      } else {
+        const s = store.getState();
+        s.paymentWebhookEvents.push({
+          eventId: event.id,
+          provider: 'stripe',
+          eventType: event.type,
+          status: 'failed',
+          processedAt: nowIso,
+        });
+        store.save();
+      }
       return {
         ok: false,
         statusCode: 400,
@@ -409,35 +513,78 @@ export async function processVerifiedPaymentWebhook(params: {
       invoice.paidAt = nowIso;
       invoice.paymentMode = 'Stripe Verified Checkout';
 
-      const paymentRec = s.payments.find(
-        (p) => p.invoiceId === invoice.id || p.checkoutSessionId === obj.id
-      );
-      if (paymentRec) {
-        paymentRec.status = 'succeeded';
-        paymentRec.paidAt = nowIso;
-        paymentRec.providerPaymentId = obj.payment_intent || obj.id;
-      }
+      if (client) {
+        if (obj.id) {
+          await client
+            .from('payments')
+            .update({
+              status: 'succeeded',
+              paid_at: nowIso,
+              provider_payment_id: obj.payment_intent || obj.id,
+            })
+            .eq('checkout_session_id', obj.id);
+        } else {
+          await client
+            .from('payments')
+            .update({
+              status: 'succeeded',
+              paid_at: nowIso,
+              provider_payment_id: obj.payment_intent || obj.id || null,
+            })
+            .eq('invoice_id', invoice.id);
+        }
 
-      if (shipment) {
-        shipment.paymentStatus = 'paid';
-        shipment.updatedAt = nowIso;
-        shipment.events.push({
-          id: `ev_${crypto.randomUUID().slice(0, 8)}`,
-          shipmentId: shipment.id,
-          trackingNumber: shipment.trackingNumber,
-          status: 'Payment Confirmed',
-          location: `${shipment.senderCity}, ${shipment.senderCountry}`,
-          facilityCode: shipment.originFacilityCode,
-          scanMethod: 'System Event',
-          timestamp: nowIso,
-          notes: `Payment verified via Stripe webhook (${event.id}) for invoice ${invoice.invoiceNumber}.`,
-          handler: 'Billing Verification Engine',
-          operatorRole: 'system',
-        });
+        if (shipment) {
+          await client
+            .from('shipments')
+            .update({ payment_status: 'paid', updated_at: nowIso })
+            .eq('id', shipment.id);
+          await client.from('tracking_events').insert({
+            shipment_id: shipment.id,
+            tracking_number: shipment.trackingNumber,
+            status: 'Payment Confirmed',
+            location: `${shipment.senderCity}, ${shipment.senderCountry}`,
+            facility_code: shipment.originFacilityCode,
+            scan_method: 'System Event',
+            occurred_at: nowIso,
+            notes: `Payment verified via Stripe webhook (${event.id}) for invoice ${invoice.invoiceNumber}.`,
+            public_visible: true,
+            handler: 'Billing Verification Engine',
+            operator_role: 'system',
+          });
+        }
+      } else {
+        const s = store.getState();
+        const paymentRec = s.payments.find(
+          (p) => p.invoiceId === invoice!.id || p.checkoutSessionId === obj.id
+        );
+        if (paymentRec) {
+          paymentRec.status = 'succeeded';
+          paymentRec.paidAt = nowIso;
+          paymentRec.providerPaymentId = obj.payment_intent || obj.id;
+        }
+
+        if (shipment) {
+          shipment.paymentStatus = 'paid';
+          shipment.updatedAt = nowIso;
+          shipment.events.push({
+            id: `ev_${crypto.randomUUID().slice(0, 8)}`,
+            shipmentId: shipment.id,
+            trackingNumber: shipment.trackingNumber,
+            status: 'Payment Confirmed',
+            location: `${shipment.senderCity}, ${shipment.senderCountry}`,
+            facilityCode: shipment.originFacilityCode,
+            scanMethod: 'System Event',
+            timestamp: nowIso,
+            notes: `Payment verified via Stripe webhook (${event.id}) for invoice ${invoice.invoiceNumber}.`,
+            handler: 'Billing Verification Engine',
+            operatorRole: 'system',
+          });
+        }
       }
 
       await appendPaymentAudit({
-        paymentId: paymentRec?.id || invoice.paymentId,
+        paymentId: invoice.paymentId,
         invoiceId: invoice.id,
         action: 'PAYMENT_VERIFIED_PAID',
         provider: 'stripe',
@@ -449,14 +596,28 @@ export async function processVerifiedPaymentWebhook(params: {
   } else if (event.type === 'payment_intent.payment_failed') {
     invoice.status = 'failed';
     invoice.paymentMode = 'Payment Failed';
-    if (shipment) shipment.paymentStatus = 'failed';
-    const paymentRec = s.payments.find((p) => p.invoiceId === invoice.id);
-    if (paymentRec) {
-      paymentRec.status = 'failed';
-      paymentRec.failureReason = obj.last_payment_error?.message || 'Payment declined';
+    if (client) {
+      await client
+        .from('payments')
+        .update({
+          status: 'failed',
+          failure_reason: obj.last_payment_error?.message || 'Payment declined',
+        })
+        .eq('invoice_id', invoice.id);
+      if (shipment) {
+        await client.from('shipments').update({ payment_status: 'failed' }).eq('id', shipment.id);
+      }
+    } else {
+      const s = store.getState();
+      if (shipment) shipment.paymentStatus = 'failed';
+      const paymentRec = s.payments.find((p) => p.invoiceId === invoice!.id);
+      if (paymentRec) {
+        paymentRec.status = 'failed';
+        paymentRec.failureReason = obj.last_payment_error?.message || 'Payment declined';
+      }
     }
     await appendPaymentAudit({
-      paymentId: paymentRec?.id,
+      paymentId: invoice.paymentId,
       invoiceId: invoice.id,
       action: 'PAYMENT_FAILED',
       provider: 'stripe',
@@ -467,11 +628,19 @@ export async function processVerifiedPaymentWebhook(params: {
   } else if (event.type === 'charge.refunded') {
     invoice.status = 'refunded';
     invoice.paymentMode = 'Refunded via Stripe';
-    if (shipment) shipment.paymentStatus = 'refunded';
-    const paymentRec = s.payments.find((p) => p.invoiceId === invoice.id);
-    if (paymentRec) paymentRec.status = 'refunded';
+    if (client) {
+      await client.from('payments').update({ status: 'refunded' }).eq('invoice_id', invoice.id);
+      if (shipment) {
+        await client.from('shipments').update({ payment_status: 'refunded' }).eq('id', shipment.id);
+      }
+    } else {
+      const s = store.getState();
+      if (shipment) shipment.paymentStatus = 'refunded';
+      const paymentRec = s.payments.find((p) => p.invoiceId === invoice!.id);
+      if (paymentRec) paymentRec.status = 'refunded';
+    }
     await appendPaymentAudit({
-      paymentId: paymentRec?.id,
+      paymentId: invoice.paymentId,
       invoiceId: invoice.id,
       action: 'PAYMENT_REFUNDED',
       provider: 'stripe',
@@ -483,16 +652,6 @@ export async function processVerifiedPaymentWebhook(params: {
     webhookOutcome = 'ignored';
   }
 
-  s.paymentWebhookEvents.push({
-    eventId: event.id,
-    provider: 'stripe',
-    eventType: event.type,
-    status: webhookOutcome,
-    processedAt: nowIso,
-  });
-  store.save();
-
-  const client = getSupabaseAdminClient();
   if (client) {
     await client.from('payment_webhook_events').insert({
       event_id: event.id,
@@ -509,6 +668,16 @@ export async function processVerifiedPaymentWebhook(params: {
         payment_mode: invoice.paymentMode,
       })
       .eq('id', invoice.id);
+  } else {
+    const s = store.getState();
+    s.paymentWebhookEvents.push({
+      eventId: event.id,
+      provider: 'stripe',
+      eventType: event.type,
+      status: webhookOutcome,
+      processedAt: nowIso,
+    });
+    store.save();
   }
 
   return {
@@ -535,7 +704,6 @@ export async function recordOfflineSettlement(params: {
     };
   }
   const nowIso = new Date().toISOString();
-  const s = store.getState();
   const paymentId = crypto.randomUUID();
   const paymentRecord: PaymentRecord = {
     id: paymentId,
@@ -550,7 +718,6 @@ export async function recordOfflineSettlement(params: {
     createdAt: nowIso,
     paidAt: nowIso,
   };
-  s.payments.unshift(paymentRecord);
 
   params.invoice.status = 'paid';
   params.invoice.paidAt = nowIso;
@@ -560,26 +727,78 @@ export async function recordOfflineSettlement(params: {
       ? `Bank Wire Verified (${ref})`
       : `Corporate Net-30 (${ref})`;
 
-  const shipment = s.shipments.find((sh) => sh.id === params.invoice.shipmentId);
-  if (shipment) {
-    shipment.paymentStatus = 'paid';
-    shipment.updatedAt = nowIso;
-    shipment.events.push({
-      id: `ev_${crypto.randomUUID().slice(0, 8)}`,
-      shipmentId: shipment.id,
-      trackingNumber: shipment.trackingNumber,
-      status: 'Payment Confirmed',
-      location: `${shipment.senderCity}, ${shipment.senderCountry}`,
-      facilityCode: shipment.originFacilityCode,
-      scanMethod: 'System Event',
-      timestamp: nowIso,
-      notes: `Finance offline settlement verified (${params.invoice.paymentMode}) by ${params.actorEmail}.`,
-      handler: 'Finance Reconciliation',
-      staffId: params.actorId,
-      operatorRole: 'finance_officer',
+  const client = getSupabaseAdminClient();
+  if (client) {
+    await client.from('payments').insert({
+      id: paymentRecord.id,
+      invoice_id: paymentRecord.invoiceId,
+      shipment_id: paymentRecord.shipmentId,
+      customer_id: paymentRecord.customerId,
+      provider: paymentRecord.provider,
+      provider_payment_id: ref,
+      amount_usd: paymentRecord.amountUsd,
+      currency: paymentRecord.currency,
+      status: 'succeeded',
+      created_at: nowIso,
+      paid_at: nowIso,
     });
+    await client
+      .from('invoices')
+      .update({
+        status: 'paid',
+        paid_at: nowIso,
+        payment_id: paymentId,
+        payment_mode: params.invoice.paymentMode,
+      })
+      .eq('id', params.invoice.id);
+
+    const { shipment } = await findShipmentByIdRepo(params.invoice.shipmentId);
+    if (shipment) {
+      await client
+        .from('shipments')
+        .update({ payment_status: 'paid', updated_at: nowIso })
+        .eq('id', shipment.id);
+      await client.from('tracking_events').insert({
+        shipment_id: shipment.id,
+        tracking_number: shipment.trackingNumber,
+        status: 'Payment Confirmed',
+        location: `${shipment.senderCity}, ${shipment.senderCountry}`,
+        facility_code: shipment.originFacilityCode,
+        scan_method: 'System Event',
+        occurred_at: nowIso,
+        notes: `Finance offline settlement verified (${params.invoice.paymentMode}) by ${params.actorEmail}.`,
+        public_visible: true,
+        handler: 'Finance Reconciliation',
+        staff_id: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(params.actorId)
+          ? params.actorId
+          : null,
+        operator_role: 'finance_officer',
+      });
+    }
+  } else {
+    const s = store.getState();
+    s.payments.unshift(paymentRecord);
+    const shipment = s.shipments.find((sh) => sh.id === params.invoice.shipmentId);
+    if (shipment) {
+      shipment.paymentStatus = 'paid';
+      shipment.updatedAt = nowIso;
+      shipment.events.push({
+        id: `ev_${crypto.randomUUID().slice(0, 8)}`,
+        shipmentId: shipment.id,
+        trackingNumber: shipment.trackingNumber,
+        status: 'Payment Confirmed',
+        location: `${shipment.senderCity}, ${shipment.senderCountry}`,
+        facilityCode: shipment.originFacilityCode,
+        scanMethod: 'System Event',
+        timestamp: nowIso,
+        notes: `Finance offline settlement verified (${params.invoice.paymentMode}) by ${params.actorEmail}.`,
+        handler: 'Finance Reconciliation',
+        staffId: params.actorId,
+        operatorRole: 'finance_officer',
+      });
+    }
+    store.save();
   }
-  store.save();
 
   await appendPaymentAudit({
     paymentId,

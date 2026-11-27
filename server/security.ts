@@ -15,13 +15,25 @@ function resolveSigningKey(): string {
   }
   if (process.env.NODE_ENV === 'production') {
     console.warn(
-      '[SECURITY] SESSION_SECRET is unset in production. Generating ephemeral process signing key; sessions will not survive restarts.'
+      '[SECURITY] SESSION_SECRET is unset in production. Prefer configuring a 32+ byte SESSION_SECRET (or rely on Supabase Auth JWTs).'
     );
   }
   return crypto.randomBytes(32).toString('hex');
 }
 
 const SIGNING_KEY = resolveSigningKey();
+
+export function hasConfiguredSessionSecret(): boolean {
+  const configured = process.env.SESSION_SECRET?.trim();
+  return Boolean(configured && configured.length >= 16);
+}
+
+export function areLocalHmacSessionsAllowed(): boolean {
+  const supabaseConfigured = Boolean(
+    process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+  );
+  return process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1' && !supabaseConfigured;
+}
 
 export interface AuthTokenPayload {
   sub: string;
@@ -36,20 +48,35 @@ export interface AuthenticatedRequest extends Request {
   rawBody?: Buffer;
 }
 
+export interface LiveAuthUserResolution {
+  id: string;
+  email: string;
+  role: UserRole;
+  active: boolean;
+  accountStatus?: 'active' | 'suspended' | 'deactivated';
+}
+
 // In-memory + pluggable persistent revocation registry (survives logout immediately)
 const revokedTokenCache = new Map<string, number>();
 let persistentRevocationChecker: ((jti: string) => Promise<boolean>) | null = null;
-let persistentRevocationWriter: ((jti: string, expiresAtIso: string) => Promise<void>) | null = null;
+let persistentRevocationWriter: ((jti: string, expiresAtIso: string, userId?: string) => Promise<void>) | null = null;
+let liveUserResolver: ((userId: string) => Promise<LiveAuthUserResolution | null>) | null = null;
 
 export function configureTokenRevocationStore(hooks: {
   isRevoked: (jti: string) => Promise<boolean>;
-  markRevoked: (jti: string, expiresAtIso: string) => Promise<void>;
+  markRevoked: (jti: string, expiresAtIso: string, userId?: string) => Promise<void>;
 }): void {
   persistentRevocationChecker = hooks.isRevoked;
   persistentRevocationWriter = hooks.markRevoked;
 }
 
-export async function revokeToken(jti: string | undefined, expEpochSec: number): Promise<void> {
+export function configureLiveUserResolver(
+  resolver: (userId: string) => Promise<LiveAuthUserResolution | null>
+): void {
+  liveUserResolver = resolver;
+}
+
+export async function revokeToken(jti: string | undefined, expEpochSec: number, userId?: string): Promise<void> {
   if (!jti) return;
   const expiresMs = expEpochSec * 1000;
   revokedTokenCache.set(jti, expiresMs);
@@ -60,7 +87,7 @@ export async function revokeToken(jti: string | undefined, expEpochSec: number):
     }
   }
   if (persistentRevocationWriter) {
-    await persistentRevocationWriter(jti, new Date(expiresMs).toISOString());
+    await persistentRevocationWriter(jti, new Date(expiresMs).toISOString(), userId);
   }
 }
 
@@ -214,7 +241,10 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  const payload = verifyAuthToken(token) || (await verifySupabaseJwt(token));
+  const payload = areLocalHmacSessionsAllowed()
+    ? verifyAuthToken(token) || (await verifySupabaseJwt(token))
+    : await verifySupabaseJwt(token);
+
   if (!payload) {
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     return;
@@ -222,6 +252,26 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   if (await isTokenRevoked(payload.jti)) {
     res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
     return;
+  }
+  if (!liveUserResolver) {
+    if (!areLocalHmacSessionsAllowed()) {
+      res.status(503).json({ error: 'Database role and account-status validator is unavailable.' });
+      return;
+    }
+  } else {
+    try {
+      const liveUser = await liveUserResolver(payload.sub);
+      const statusOk = !liveUser?.accountStatus || liveUser.accountStatus === 'active';
+      if (!liveUser || !liveUser.active || !statusOk) {
+        res.status(401).json({ error: 'Account is inactive, suspended, or no longer exists. Please sign in again.' });
+        return;
+      }
+      payload.role = liveUser.role;
+      payload.email = liveUser.email;
+    } catch {
+      res.status(503).json({ error: 'Unable to verify account permissions against database.' });
+      return;
+    }
   }
   req.authUser = payload;
   next();
@@ -272,11 +322,23 @@ export function rateLimit(bucketName: string, maxRequests: number, windowMs: num
   };
 }
 
-// Per-(IP + email) brute-force login throttle
+// Per-(IP + email) brute-force login throttle (in-memory + optional Supabase persistence)
 const loginFailures = new Map<string, { count: number; lockedUntil: number; firstAt: number }>();
 const MAX_LOGIN_FAILURES = 5;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_LOCKOUT_MS = 15 * 60_000;
+
+interface PersistentLoginThrottleHooks {
+  check: (key: string) => Promise<{ allowed: boolean; retryAfterSec?: number } | null>;
+  recordFailure: (key: string, maxFailures: number, windowMs: number, lockoutMs: number) => Promise<void>;
+  clear: (key: string) => Promise<void>;
+}
+
+let persistentLoginThrottle: PersistentLoginThrottleHooks | null = null;
+
+export function configureLoginThrottleStore(hooks: PersistentLoginThrottleHooks): void {
+  persistentLoginThrottle = hooks;
+}
 
 export function checkLoginThrottle(ip: string, email: string): { allowed: boolean; retryAfterSec?: number } {
   const key = `${ip}:${email.toLowerCase()}`;
@@ -289,6 +351,19 @@ export function checkLoginThrottle(ip: string, email: string): { allowed: boolea
   if (now - rec.firstAt > LOGIN_WINDOW_MS) {
     loginFailures.delete(key);
     return { allowed: true };
+  }
+  return { allowed: true };
+}
+
+export async function checkLoginThrottleAsync(
+  ip: string,
+  email: string
+): Promise<{ allowed: boolean; retryAfterSec?: number }> {
+  const local = checkLoginThrottle(ip, email);
+  if (!local.allowed) return local;
+  if (persistentLoginThrottle) {
+    const remote = await persistentLoginThrottle.check(`${ip}:${email.toLowerCase()}`);
+    if (remote && !remote.allowed) return remote;
   }
   return { allowed: true };
 }
@@ -307,8 +382,27 @@ export function recordFailedLogin(ip: string, email: string): void {
   }
 }
 
+export async function recordFailedLoginAsync(ip: string, email: string): Promise<void> {
+  recordFailedLogin(ip, email);
+  if (persistentLoginThrottle) {
+    await persistentLoginThrottle.recordFailure(
+      `${ip}:${email.toLowerCase()}`,
+      MAX_LOGIN_FAILURES,
+      LOGIN_WINDOW_MS,
+      LOGIN_LOCKOUT_MS
+    );
+  }
+}
+
 export function clearFailedLogin(ip: string, email: string): void {
   loginFailures.delete(`${ip}:${email.toLowerCase()}`);
+}
+
+export async function clearFailedLoginAsync(ip: string, email: string): Promise<void> {
+  clearFailedLogin(ip, email);
+  if (persistentLoginThrottle) {
+    await persistentLoginThrottle.clear(`${ip}:${email.toLowerCase()}`);
+  }
 }
 
 export const STAFF_ROLES: UserRole[] = [

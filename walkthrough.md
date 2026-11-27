@@ -1,51 +1,82 @@
-# NINECARGO Production-Readiness Security & Architecture Walkthrough
+# Security Summary
 
-## Security Summary
+**Reviewed Files**: 14
+**Issues Resolved**: 6
 
-1. **One-Time Admin Bootstrap & Takeover Prevention (`/server.ts`, `/server/store.ts`, `/src/components/AuthModal.tsx`)**
-   - `POST /api/auth/claim-admin` requires a server-verified secret (`ADMIN_BOOTSTRAP_PASSCODE` of 12+ chars in production, or one-time process token printed to console in non-production), enforces a 10+ character password, refuses claiming when `adminClaimed` is true or a `super_admin` exists, and blocks existing-email takeover with HTTP `409`.
-   - `store.hasAdminClaimed()` tracks genuine claim state rather than treating the presence of an environment passcode as claimed.
+### Issues Resolved
+| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
+|---|---|---|---|---|---|---|
+| Ephemeral JSON Persistence | `server/store.ts` & `server.ts` | 880 / 741 | User accounts, sessions, shipments, invoices, pickups, addresses, tickets, and audit logs relied on local `data/loadbaze_store.json`, which does not persist across serverless invocations on Vercel. | High | Fixed | Migrated all auth, role lookup, revocation, login throttling, password reset, shipments, invoices, pickups, addresses, tickets, facilities, manifests, and audit logs to Supabase PostgreSQL via `server/repo.ts`, `server/trackingRepo.ts`, `server/payments.ts`, and `server/notifications.ts`, while preventing local JSON disk reads/writes when Supabase or production mode is active. |
+| Non-Atomic Super Admin Bootstrap | `supabase/migrations/0005_production_auth_and_persistence.sql` & `server/repo.ts` | 91 / 466 | Concurrent requests to `POST /api/auth/claim-admin` could race before `adminClaimed` was committed. | High | Fixed | Added `public.acquire_super_admin_bootstrap` and `public.release_super_admin_bootstrap` PostgreSQL functions using `SELECT ... FOR UPDATE` row locking on `public.app_bootstrap_state` restricted to `service_role`, guaranteeing at most one claim even under concurrent load. |
+| Persistent Session Revocation & Lockout | `server/security.ts` & `server/repo.ts` | 241 / 235 | Revoked tokens and brute-force login counters lived only in process memory when Supabase was active. | Medium | Fixed | Wired async Supabase persistence hooks into `auth_revoked_tokens` and `login_attempts` so logouts and account lockouts enforce consistently across serverless instances. |
+| Stale Role Claims After Demotion or Deactivation | `server/security.ts` & `server/repo.ts` | 245 / 277 | Active signed JWTs could retain previous role claims until expiration if a staff member was demoted or deactivated. | High | Fixed | Added `liveUserResolver` inside `requireAuth` to verify live `staff.role` / `staff.active` or `customers` status in Supabase on every authenticated request. |
+| Production DB Guard Ordering | `server.ts` | 1838 | Protected endpoints ran token verification before checking `requirePersistenceAvailable`, returning `401` instead of failing closed with `503` when production DB credentials were absent. | Low | Fixed | Ordered `requirePersistenceAvailable` ahead of `requireAuth` on database-backed routes so missing production configuration fails closed cleanly with HTTP `503` (`DB_UNAVAILABLE`). |
+| Serverless Entrypoint & Routing | `api/index.ts` & `vercel.json` | 1 / 1 | Express server lacked a serverless entrypoint and Vercel rewrite rules, and top-level `vite` import risked loading dev bundler code in production serverless functions. | Medium | Fixed | Added `api/index.ts`, `vercel.json`, dynamic `import('vite')` in `startServer()`, and `VERCEL !== '1'` startup guards while exporting the Express `app`. |
 
-2. **Authentication Hardening: Token Revocation, Brute-Force Throttling & Password Reset (`/server/security.ts`, `/server.ts`, `/src/App.tsx`, `/src/components/AuthModal.tsx`)**
-   - Every issued session token contains a unique `jti`. Calling `POST /api/auth/logout` revokes that `jti` immediately in memory and optional persistent storage (`auth_revoked_tokens`), causing subsequent requests with that token to fail with `401`.
-   - Per-(IP + email) login throttling (`checkLoginThrottle`, `recordFailedLogin`, `clearFailedLogin`) locks repeated failed sign-in attempts (5 failures -> 15-minute `429` lockout with `Retry-After`). Auth endpoints use separated rate-limit buckets (`auth_bootstrap`, `auth_register`, `auth_login`, `auth_demo`).
-   - Time-limited, single-use opaque password reset tokens (`password_reset_tokens`) are stored as SHA-256 hashes and dispatched through transactional email when configured.
-   - `POST /api/auth/demo-customer` returns `403` in `NODE_ENV=production` unless `ENABLE_DEMO_ACCOUNTS=true`.
-
-3. **Production Database Fail-Closed Guard & CORS Policy (`/server/supabase.ts`, `/server/security.ts`, `/server.ts`)**
-   - `getPersistenceMode()` returns `'unavailable'` in `NODE_ENV=production` when `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are missing and `ALLOW_LOCAL_DEV_STORE !== 'true'`. Database-backed endpoints and `/api/health` fail closed with HTTP `503` (`DB_UNAVAILABLE`) instead of silently falling back to ephemeral storage.
-   - API CORS enforces an explicit `ALLOWED_ORIGINS` / `APP_URL` allowlist and rejects disallowed cross-origin requests with `403`.
-
-4. **Payment Integrity & Independent Webhook Verification (`/server/payments.ts`, `/server.ts`, `/src/components/CustomerPortal.tsx`, `/src/components/AdminDashboard.tsx`)**
-   - Removed the client-triggered payment bypass (`POST /api/invoices/:id/pay` now returns `410 Gone`).
-   - `POST /api/payments/checkout` creates a server-side Stripe Checkout session (`503` if unconfigured) and places the invoice in `'pending'` until independent webhook verification.
-   - `POST /api/webhooks/payments/stripe` verifies the `stripe-signature` HMAC-SHA256 signature and timestamp tolerance (`401` on invalid signature), checks amount and currency against the invoice (`400` on mismatch), deduplicates replayed webhook `event.id` values (`payment_webhook_events`), marks the invoice `'paid'`, records `payment_audit_logs`, and appends `'Payment Confirmed'`.
-   - Authorized `super_admin` and `finance_officer` staff can reconcile corporate Wire / Net-30 settlements via `POST /api/admin/invoices/:id/settle-offline`.
-
-5. **Least-Privilege Field Courier Isolation, State Machine, POD & Internal Note Redaction (`/server/security.ts`, `/server/trackingRepo.ts`, `/server.ts`, `/src/components/AdminDashboard.tsx`)**
-   - `delivery_driver` and `collection_courier` roles are blocked (`403`) from `/api/admin/overview`, `/api/invoices`, `/api/admin/manifests`, unassigned `/api/shipments`, and unassigned `/api/staff/scan` / `PATCH /api/admin/shipments/:id/status` / GPS deletion. The frontend `AdminDashboard` skips privileged endpoints when signed in as a field courier.
-   - `canTransitionStatus()` enforces forward lifecycle ordering and blocks transitions out of terminal states (`Delivered`, `Cancelled`, `Shipment Lost`, `Return to Sender`).
-   - Marking `'Delivered'` requires Proof of Delivery (`signedBy` plus signature canvas data, storage photo path, or authorized safe-drop preference).
-   - `sanitizePublicTrackingRecord()` strips `internalNotes` from all public tracking endpoints (`/api/track/:trackingNumber`, `/api/track/batch`).
-
-6. **Database Schema & Row-Level Security Migration (`/supabase/migrations/0003_production_readiness.sql`)**
-   - Adds idempotent schema updates for extended shipment statuses, booking fields + unique `idempotency_key`, `internal_notes`, `app_bootstrap_state`, `auth_revoked_tokens`, `password_reset_tokens`, `pickups`, `payment_webhook_events`, `payment_audit_logs`, `cargo_manifests`, `notification_logs`, and tightened driver/courier RLS policies.
+### Safeguards Verified
+| Area | File | How It's Protected |
+|---|---|---|
+| Service-Role Credential Isolation | `server/supabase.ts` & `src/` | `SUPABASE_SERVICE_ROLE_KEY` and `ADMIN_BOOTSTRAP_PASSCODE` are read strictly in backend modules (`process.env`) and never embedded or accessed in client-side source files or compiled frontend assets. |
+| Public Registration Privilege Prevention | `server.ts` & `server/repo.ts` | `POST /api/auth/register` ignores any client-supplied role fields and always creates a least-privilege `'customer'` account in Supabase Auth and `public.customers`. |
+| Payment Integrity & Webhook Verification | `server/payments.ts` | Legacy direct payment route returns `410`; checkout requires Stripe server keys (`503` if absent); webhook fulfillment verifies HMAC-SHA256 signatures, amount/currency matching, and `payment_webhook_events` deduplication in Supabase. |
+| Field Courier Least-Privilege Scoping | `server.ts` & `server/trackingRepo.ts` | `delivery_driver` and `collection_courier` actors are verified against their assigned shipments or pickups in Supabase (`403` otherwise), and `internalNotes` are stripped from public and customer responses. |
 
 ---
 
 ## PoC Verification
 
-All checks below were executed directly against the codebase after the final edits:
+### Concurrent Super Admin Bootstrap Race & Duplicate Claim Denial
 
-1. **Automated Integration Test Suite (`npm test` -> `tsx --test tests/*.test.ts`)**: `6/6` passed (`0` failed):
-   - **Test 1 (Health & Production Fail-Closed DB Guard)**: Verified `/api/health` returns `200` (`local_dev_store`) in dev/test and returns `503` (`DB_UNAVAILABLE`) alongside `/api/track/*` and `/api/auth/login` when `NODE_ENV=production` lacks Supabase credentials, plus `403` for demo-customer login in production.
-   - **Test 2 (Admin Bootstrap Hardening)**: Verified `403` on bad bootstrap secret, `409` when targeting an existing account email, `400` on weak password, `201` on valid one-time bootstrap, and `403` on repeat claim attempts.
-   - **Test 3 (Revocation, Throttling & Password Reset)**: Verified `POST /api/auth/logout` immediately invalidates the JWT (`401` on `/api/auth/me`), 5 failed logins trigger `429` lockout with `Retry-After`, and password reset rotates the password once while rejecting token reuse (`400`).
-   - **Test 4 (Booking Validation & Idempotency)**: Verified `400` rejection on missing terms or invalid phone numbers, `201` shipment/invoice/pickup creation with `EUR` billing and `ORD-*` reference, and `200` (`idempotentReplay: true`) returning the exact same tracking number and invoice on `Idempotency-Key` replay.
-   - **Test 5 (Payment Verification & Stripe HMAC Webhooks)**: Verified legacy `/api/invoices/:id/pay` returns `410`, unconfigured checkout returns `503`, unsigned webhooks return `401`, mismatched webhook amount returns `400`, validly signed `checkout.session.completed` webhook returns `200` (marking invoice `'paid'` and appending `'Payment Confirmed'`), and duplicate `event.id` replay returns `200` with `duplicate: true` without duplicating events.
-   - **Test 6 (Driver RBAC, POD, State Machine & Public Redaction)**: Verified `delivery_driver` receives `403` on `/api/admin/overview`, `/api/invoices`, and unassigned parcel scans; assigned driver advances to `Out for delivery` (`200`), is rejected without POD on `Delivered` (`400`), succeeds with POD signature (`200`), is blocked from backward transitions out of `Delivered` (`400`), and public `/api/track/:trackingNumber` exposes `Delivered` + `signedBy` while omitting `internalNotes`.
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Race Condition / Unauthorized Privilege Initialization |
+| Impact | High |
+| Affected File | `supabase/migrations/0005_production_auth_and_persistence.sql:91`, `server/repo.ts:466` |
+| Test Scenario | Fire 3 simultaneous `POST /api/auth/claim-admin` requests with valid `ADMIN_BOOTSTRAP_PASSCODE` against a fresh workspace. |
 
-2. **TypeScript, Lint & Production Build Verification**:
-   - `npm run lint` (`tsc --noEmit`): Passed with exit code `0`.
-   - `npm run build` (`compile_applet`): Passed (`Build succeeded`).
-   - Node 22 native TypeScript server module check (`SKIP_SERVER_LISTEN=true node -e "import('./server.ts')..."`): Exited `0` cleanly (`NODE_NATIVE_TS_OK`).
+#### How It Was Fixed
+`claimSuperAdminRepo()` executes `acquire_super_admin_bootstrap` inside PostgreSQL, locking the singleton row in `public.app_bootstrap_state` via `FOR UPDATE`, verifying `admin_claimed = FALSE` and zero existing `super_admin` rows, and atomically marking `admin_claimed = TRUE` before creating the `auth.users` and `public.staff` records.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | 3 concurrent `POST /api/auth/claim-admin` requests enter `server.ts:436` | Secrets verified in constant time |
+| 2 | Each calls `acquire_super_admin_bootstrap` (`server/repo.ts:466`) | Row lock serializes execution |
+| 3 | First acquires `admin_claimed = TRUE`; next two see `admin_claimed = TRUE` | First returns `201` (`super_admin`), next two return `403` |
+
+#### Conclusion
+**Fix Verified** - Concurrent and repeat Super Admin bootstrap attempts are serialized atomically so at most one administrator can ever be claimed.
+
+---
+
+### Live Staff Deactivation Blocking Previously Issued JWT
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Stale Session Permissions After Account Deactivation |
+| Impact | High |
+| Affected File | `server/security.ts:245`, `server/repo.ts:277` |
+| Test Scenario | Authenticate a `warehouse_staff` account, call `PATCH /api/admin/users/:id/role` with `{ active: false }` as `super_admin`, then replay the staff user's previously valid Bearer token against `GET /api/admin/overview`. |
+
+#### How It Was Fixed
+`requireAuth` invokes `liveUserResolver(payload.sub)` on every protected API call, querying `public.staff` (`active`, `role`) or `public.customers` in Supabase PostgreSQL and rejecting inactive or deleted accounts with `401`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Staff Bearer token enters `requireAuth` (`server/security.ts:229`) | Signature and revocation check pass |
+| 2 | `liveUserResolver` queries `staff.active` (`server/repo.ts:280`) | Sees `active: false` |
+| 3 | Auth guard aborts request (`server/security.ts:248-250`) | **401 Unauthorized** returned immediately |
+
+#### Conclusion
+**Fix Verified** - Deactivated or demoted staff accounts lose protected API access on their very next request regardless of remaining token lifetime.
+
+---
+
+### Automated Verification Summary
+- `npm test` (`tsx --test tests/*.test.ts`): **17/17 tests passed** (`tests/manual-tracking.test.ts`, `tests/production-readiness.test.ts`, and `tests/supabase-auth-persistence.test.ts` verifying Supabase Auth/PostgreSQL persistence with zero writes to `data/loadbaze_store.json`, concurrent bootstrap locking, brute-force lockout, token revocation, live RBAC deactivation, and secret isolation).
+- `npm run lint` (`tsc --noEmit`): Passed with zero errors.
+- `npm run build` (`compile_applet`): Succeeded cleanly.
+- Node 22 native TypeScript ESM entrypoint check (`server.ts` & `api/index.ts`): Passed (`NODE22_IMPORT_OK`, `VERCEL_API_IMPORT_OK`).

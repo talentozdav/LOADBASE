@@ -21,7 +21,11 @@ export async function testServerIntegration(id: string): Promise<IntegrationTest
       message: res.message,
       latencyMs: res.latencyMs,
       details: {
+        migrationVersion: res.migrationVersion,
+        migrationVerified: res.migrationVerified,
         tablesChecked: res.tablesChecked,
+        columnsChecked: res.columnsChecked,
+        rpcChecked: res.rpcChecked,
         bucketsChecked: res.bucketsChecked,
       },
     };

@@ -37,17 +37,14 @@ async function fetchWithOneRetry(url: string, init: RequestInit): Promise<{ ok: 
   return { ok: false, status: 0, errorText: 'Max retries exceeded' };
 }
 
-async function persistNotificationLog(entry: NotificationLogRecord): Promise<void> {
-  const s = store.getState();
-  s.notificationLogs.unshift(entry);
-  if (s.notificationLogs.length > 500) s.notificationLogs.length = 500;
-  store.save();
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+async function persistNotificationLog(entry: NotificationLogRecord): Promise<void> {
   const client = getSupabaseAdminClient();
   if (client) {
     await client.from('notification_logs').insert({
       id: entry.id,
-      user_id: entry.userId || null,
+      user_id: entry.userId && UUID_REGEX.test(entry.userId) ? entry.userId : null,
       recipient: entry.recipient,
       channel: entry.channel,
       provider: entry.provider,
@@ -58,7 +55,13 @@ async function persistNotificationLog(entry: NotificationLogRecord): Promise<voi
       tracking_number: entry.trackingNumber || null,
       created_at: entry.createdAt,
     });
+    return;
   }
+
+  const s = store.getState();
+  s.notificationLogs.unshift(entry);
+  if (s.notificationLogs.length > 500) s.notificationLogs.length = 500;
+  store.save();
 }
 
 export async function dispatchTransactionalNotification(params: {
@@ -70,8 +73,8 @@ export async function dispatchTransactionalNotification(params: {
   body: string;
   trackingNumber?: string;
 }): Promise<void> {
-  const s = store.getState();
   const nowIso = new Date().toISOString();
+  const client = getSupabaseAdminClient();
 
   if (params.userId && (params.prefs?.inApp ?? true)) {
     const inApp: NotificationRecord = {
@@ -84,9 +87,26 @@ export async function dispatchTransactionalNotification(params: {
       read: false,
       createdAt: nowIso,
     };
-    s.notifications.unshift(inApp);
-    if (s.notifications.length > 500) s.notifications.length = 500;
-    store.save();
+
+    if (client) {
+      if (UUID_REGEX.test(params.userId)) {
+        await client.from('notifications').insert({
+          id: inApp.id,
+          user_id: inApp.userId,
+          channel: 'in_app',
+          title: inApp.title,
+          body: inApp.body,
+          tracking_number: inApp.trackingNumber || null,
+          read: false,
+          created_at: inApp.createdAt,
+        });
+      }
+    } else {
+      const s = store.getState();
+      s.notifications.unshift(inApp);
+      if (s.notifications.length > 500) s.notifications.length = 500;
+      store.save();
+    }
   }
 
   // Email delivery (only sends & records 'sent' when Resend is configured and HTTP 2xx returned)

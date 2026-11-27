@@ -2,15 +2,17 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import {
   ALL_SHIPMENT_STATUSES,
   SHIPMENT_STATUSES,
   type CargoManifestRecord,
+  type FacilityRecord,
   type FacilityTransferRecord,
   type FacilityType,
   type IntegrationStatus,
+  type InvoiceRecord,
   type PackageCategory,
+  type PublicUserProfile,
   type ServiceMethodId,
   type ShipmentRecord,
   type ShipmentStatus,
@@ -19,11 +21,8 @@ import { SERVER_BRAND } from './server/brand.ts';
 import { calculateQuotes, COUNTRIES } from './server/rateEngine.ts';
 import {
   type AuthenticatedRequest,
-  checkLoginThrottle,
-  clearFailedLogin,
-  generateOpaqueToken,
-  hashOpaqueToken,
-  hashPassword,
+  checkLoginThrottleAsync,
+  clearFailedLoginAsync,
   isOriginAllowed,
   isPortalAdminRole,
   isStaffRole,
@@ -32,7 +31,7 @@ import {
   isValidPostalCode,
   PORTAL_ADMIN_ROLES,
   rateLimit,
-  recordFailedLogin,
+  recordFailedLoginAsync,
   requireAuth,
   requireRoles,
   revokeToken,
@@ -40,13 +39,15 @@ import {
   sanitizePositiveNumber,
   sanitizeText,
   signAuthToken,
-  verifyPassword,
 } from './server/security.ts';
-import { store, type StoredUser } from './server/store.ts';
+import { store } from './server/store.ts';
 import {
   createSignedShipmentFileUrl,
   getPersistenceMode,
+  getSupabaseAdminClient,
   getSupabaseConfigStatus,
+  isSupabaseConfigured,
+  testSupabaseLiveConnection,
   uploadShipmentFileToStorage,
 } from './server/supabase.ts';
 import { testServerIntegration } from './server/integrations.ts';
@@ -60,6 +61,7 @@ import { dispatchTransactionalNotification, getNotificationProviderStatus } from
 import {
   appendImmutableScanEvent,
   clearDriverGpsLocation,
+  findShipmentByIdRepo,
   findShipmentByTrackingOrPayload,
   generateUnpredictableTrackingNumber,
   getStaffShipmentTrackingDetail,
@@ -70,11 +72,58 @@ import {
   sanitizeCustomerShipmentRecord,
   sanitizePublicTrackingRecord,
   syncCreatedShipmentToSupabase,
-  syncFacilityToSupabase,
-  syncManifestToSupabase,
-  syncPickupToSupabase,
   updateDriverGpsLocation,
 } from './server/trackingRepo.ts';
+import {
+  addAuditLogRepo,
+  assignStaffFacilityRepo,
+  authenticateUserRepo,
+  checkShipmentIdempotencyRepo,
+  claimSuperAdminRepo,
+  confirmPasswordResetRepo,
+  createAddressRepo,
+  createContactInquiryRepo,
+  createFacilityRepo,
+  createManifestRepo,
+  createPasswordResetRequestRepo,
+  createPickupRepo,
+  createStaffUserRepo,
+  createTicketRepo,
+  deleteAddressRepo,
+  ensureCustomerRecordForUser,
+  getAdminBootstrapStatus,
+  getAdminOverviewDataRepo,
+  getComplianceRuleRepo,
+  getDriverAssignmentsRepo,
+  getInvoiceByIdRepo,
+  getUserByIdRepo,
+  initSecurityPersistenceHooks,
+  listAddressesRepo,
+  listAllUsersRepo,
+  listAuditLogsRepo,
+  listCargoManifestsRepo,
+  listInvoicesForActorRepo,
+  listNotificationsRepo,
+  listPickupsForActorRepo,
+  listRatesRepo,
+  listTicketsRepo,
+  listZonesRepo,
+  markNotificationsReadRepo,
+  persistCreatedInvoiceToSupabase,
+  registerCustomerRepo,
+  replyTicketRepo,
+  subscribeNewsletterRepo,
+  updateComplianceRuleRepo,
+  updateFacilityRepo,
+  updateManifestStatusRepo,
+  updatePickupRepo,
+  updateRateRepo,
+  updateTicketStatusRepo,
+  updateUserProfileRepo,
+  updateUserRoleRepo,
+  updateZoneRepo,
+  verifyCourierAssignedToShipmentRepo,
+} from './server/repo.ts';
 
 interface RequestWithRawBody extends Request {
   rawBody?: string;
@@ -84,6 +133,14 @@ interface RequestWithRawBody extends Request {
 const PORT = Number(process.env.PORT) || 3000;
 const CANONICAL_ORIGIN = SERVER_BRAND.canonicalOrigin;
 export const app = express();
+
+initSecurityPersistenceHooks();
+
+const asyncHandler =
+  (fn: (req: Request, res: Response, next: NextFunction) => Promise<void>) =>
+  (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 
 app.set('trust proxy', 1);
 app.use(
@@ -149,8 +206,8 @@ function addDaysIso(days: number): string {
   return new Date(Date.now() + days * 86400_000).toISOString();
 }
 
-function resolveFacilityCodeForCountry(countryCode: string): string {
-  const fac = store.getState().facilities.find((f) => f.active && f.country === countryCode);
+function resolveFacilityCodeForCountry(facilities: FacilityRecord[], countryCode: string): string {
+  const fac = facilities.find((f) => f.active && f.country === countryCode);
   return fac?.code || `${countryCode}-HUB-01`;
 }
 
@@ -220,48 +277,60 @@ function getIntegrationsStatus(): IntegrationStatus[] {
 // PUBLIC ENDPOINTS
 // ============================================================================
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', asyncHandler(async (req, res) => {
   const sb = getSupabaseConfigStatus();
   const persistenceMode = getPersistenceMode();
-  const status = persistenceMode === 'unavailable' ? 'degraded' : 'ok';
-  res.status(persistenceMode === 'unavailable' ? 503 : 200).json({
+  const deepCheck = req.query?.deep === 'true' || req.query?.live === 'true';
+  const liveSchema = deepCheck && sb.ready ? await testSupabaseLiveConnection() : undefined;
+  const schemaHealthy = !liveSchema || liveSchema.status === 'connected';
+  const status = persistenceMode === 'unavailable' || !schemaHealthy ? 'degraded' : 'ok';
+  res.status(status === 'ok' ? 200 : 503).json({
     status,
     brand: SERVER_BRAND.companyName,
     canonicalOrigin: CANONICAL_ORIGIN,
     persistenceMode,
     supabase: sb,
+    ...(liveSchema ? { supabaseLive: liveSchema } : {}),
     payments: getPaymentProviderConfig(),
     notifications: getNotificationProviderStatus(),
     timestamp: new Date().toISOString(),
   });
-});
+}));
 
-app.get('/api/meta', async (_req, res) => {
-  const s = store.getState();
-  const { facilities } = await listFacilitiesFromRepo();
+app.get('/api/meta', requirePersistenceAvailable, asyncHandler(async (_req, res) => {
+  const [{ facilities }, rateConfigs, zoneConfigs, complianceRule] = await Promise.all([
+    listFacilitiesFromRepo(),
+    listRatesRepo(),
+    listZonesRepo(),
+    getComplianceRuleRepo(),
+  ]);
   res.json({
     brand: 'NINECARGO',
     canonicalOrigin: CANONICAL_ORIGIN,
     countries: COUNTRIES,
-    services: s.rateConfigs.filter((r) => r.active),
-    zones: s.zoneConfigs.filter((z) => z.active),
+    services: rateConfigs.filter((r) => r.active),
+    zones: zoneConfigs.filter((z) => z.active),
     facilities: facilities.filter((f) => f.active),
     statuses: SHIPMENT_STATUSES,
     complianceSummary: {
-      prohibitedCount: s.complianceRule.prohibitedKeywords.length,
-      restrictedCountries: s.complianceRule.restrictedCountries,
-      highValueThresholdUsd: s.complianceRule.highValueThresholdUsd,
+      prohibitedCount: complianceRule.prohibitedKeywords.length,
+      restrictedCountries: complianceRule.restrictedCountries,
+      highValueThresholdUsd: complianceRule.highValueThresholdUsd,
     },
   });
-});
+}));
 
-app.get('/api/facilities', async (_req, res) => {
+app.get('/api/facilities', requirePersistenceAvailable, asyncHandler(async (_req, res) => {
   const { facilities, dataSource } = await listFacilitiesFromRepo();
   res.json({ facilities, dataSource });
-});
+}));
 
-app.post('/api/quotes', rateLimit('quotes', 45, 60_000), (req, res) => {
-  const s = store.getState();
+app.post('/api/quotes', requirePersistenceAvailable, rateLimit('quotes', 45, 60_000), asyncHandler(async (req, res) => {
+  const [rateConfigs, zoneConfigs, complianceRule] = await Promise.all([
+    listRatesRepo(),
+    listZonesRepo(),
+    getComplianceRuleRepo(),
+  ]);
   const body = req.body || {};
   const originCountry = sanitizeText(body.originCountry, 4).toUpperCase() || 'DE';
   const destinationCountry = sanitizeText(body.destinationCountry, 4).toUpperCase() || 'US';
@@ -295,9 +364,9 @@ app.post('/api/quotes', rateLimit('quotes', 45, 60_000), (req, res) => {
       isBusinessAccount,
       negotiatedDiscountPct: isBusinessAccount ? 12 : 0,
     },
-    s.rateConfigs,
-    s.zoneConfigs,
-    s.complianceRule
+    rateConfigs,
+    zoneConfigs,
+    complianceRule
   );
 
   res.json({
@@ -305,9 +374,9 @@ app.post('/api/quotes', rateLimit('quotes', 45, 60_000), (req, res) => {
     disclaimer:
       'Estimates calculated from the NINECARGO Tariff Engine (ninecargo.com) for Europe, the United States, and Canada. Final duties, VAT, and destination customs levies depend on HS classification and destination country regulations.',
   });
-});
+}));
 
-app.get('/api/track/:trackingNumber', requirePersistenceAvailable, rateLimit('track', 60, 60_000), async (req, res) => {
+app.get('/api/track/:trackingNumber', requirePersistenceAvailable, rateLimit('track', 60, 60_000), asyncHandler(async (req, res) => {
   const code = sanitizeText(req.params.trackingNumber, 80).toUpperCase();
   if (!code) {
     res.status(400).json({ error: 'Tracking number is required.' });
@@ -320,9 +389,9 @@ app.get('/api/track/:trackingNumber', requirePersistenceAvailable, rateLimit('tr
   }
 
   res.json(sanitizePublicTrackingRecord(shipment, dataSource));
-});
+}));
 
-app.post('/api/track/batch', rateLimit('track', 30, 60_000), async (req, res) => {
+app.post('/api/track/batch', requirePersistenceAvailable, rateLimit('track', 30, 60_000), asyncHandler(async (req, res) => {
   const rawList = Array.isArray(req.body?.trackingNumbers) ? req.body.trackingNumbers.slice(0, 15) : [];
   const codes = rawList.map((c: unknown) => sanitizeText(c, 80).toUpperCase()).filter(Boolean);
   if (codes.length === 0) {
@@ -338,27 +407,19 @@ app.post('/api/track/batch', rateLimit('track', 30, 60_000), async (req, res) =>
     })
   );
   res.json({ results });
-});
+}));
 
-app.post('/api/newsletter', rateLimit('newsletter', 15, 60_000), (req, res) => {
+app.post('/api/newsletter', requirePersistenceAvailable, rateLimit('newsletter', 15, 60_000), asyncHandler(async (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   if (!isValidEmail(email)) {
     res.status(400).json({ error: 'Please enter a valid email address.' });
     return;
   }
-  const s = store.getState();
-  if (!s.newsletterSubscribers.some((n) => n.email === email)) {
-    s.newsletterSubscribers.push({
-      id: `sub_${crypto.randomUUID().slice(0, 8)}`,
-      email,
-      subscribedAt: new Date().toISOString(),
-    });
-    store.save();
-  }
+  await subscribeNewsletterRepo(email);
   res.json({ ok: true, message: 'Subscribed to NINECARGO Courier & Corridor Briefings (ninecargo.com).' });
-});
+}));
 
-app.post('/api/contact', rateLimit('contact', 15, 60_000), (req, res) => {
+app.post('/api/contact', requirePersistenceAvailable, rateLimit('contact', 15, 60_000), asyncHandler(async (req, res) => {
   const name = sanitizeText(req.body?.name, 100);
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const company = sanitizeText(req.body?.company, 120);
@@ -367,42 +428,20 @@ app.post('/api/contact', rateLimit('contact', 15, 60_000), (req, res) => {
     res.status(400).json({ error: 'Please provide your name, a valid email, and a message (min 10 chars).' });
     return;
   }
-  const s = store.getState();
-  s.contactInquiries.unshift({
-    id: `inq_${crypto.randomUUID().slice(0, 8)}`,
-    name,
-    email,
-    company,
-    message,
-    createdAt: new Date().toISOString(),
-  });
-  store.save();
-  res.json({ ok: true, reference: `INQ-${crypto.randomInt(10000, 99999)}` });
-});
+  const reference = await createContactInquiryRepo({ name, email, company, message });
+  res.json({ ok: true, reference });
+}));
 
 // ============================================================================
 // AUTHENTICATION & ACCOUNT ROUTES
 // ============================================================================
 
-app.get('/api/auth/admin-status', (_req, res) => {
-  const envPasscodeActive = Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim());
-  const demoAccountsEnabled =
-    process.env.NODE_ENV !== 'production' || process.env.ENABLE_DEMO_ACCOUNTS === 'true';
-  res.json({
-    adminClaimed: store.hasAdminClaimed(),
-    envPasscodeActive,
-    bootstrapConfigured: store.isBootstrapConfigured(),
-    demoAccountsEnabled,
-  });
-});
+app.get('/api/auth/admin-status', requirePersistenceAvailable, asyncHandler(async (_req, res) => {
+  const status = await getAdminBootstrapStatus();
+  res.json(status);
+}));
 
-app.post('/api/auth/claim-admin', requirePersistenceAvailable, rateLimit('auth_bootstrap', 10, 60_000), (req, res) => {
-  const s = store.getState();
-  if (store.hasAdminClaimed()) {
-    res.status(403).json({ error: 'Super Admin access has already been claimed. Please sign in normally.' });
-    return;
-  }
-
+app.post('/api/auth/claim-admin', requirePersistenceAvailable, rateLimit('auth_bootstrap', 10, 60_000), asyncHandler(async (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const fullName = sanitizeText(req.body?.fullName, 100) || 'Global Operations Administrator';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -413,66 +452,37 @@ app.post('/api/auth/claim-admin', requirePersistenceAvailable, rateLimit('auth_b
     return;
   }
 
-  const secretCheck = store.verifyBootstrapSecret(passcode);
-  if (!secretCheck.ok) {
-    store.addAudit({
-      actorId: 'anonymous',
-      actorEmail: email,
-      actorRole: 'anonymous',
-      action: 'ADMIN_BOOTSTRAP_DENIED',
-      target: email,
-      details: secretCheck.error || 'Bootstrap secret verification failed.',
-      ip: req.ip || 'unknown',
-    });
-    res.status(403).json({ error: secretCheck.error });
+  const outcome = await claimSuperAdminRepo({ email, fullName, password, passcode });
+  if (!outcome.ok || !outcome.user || !outcome.token) {
+    if (outcome.statusCode === 403) {
+      await addAuditLogRepo({
+        actorId: 'anonymous',
+        actorEmail: email,
+        actorRole: 'anonymous',
+        action: 'ADMIN_BOOTSTRAP_DENIED',
+        target: email,
+        details: outcome.error || 'Bootstrap claim denied.',
+        ip: req.ip || 'unknown',
+      });
+    }
+    res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to claim Super Admin access.' });
     return;
   }
 
-  if (password.length < 10) {
-    res.status(400).json({ error: 'Administrator password must be at least 10 characters.' });
-    return;
-  }
-
-  // Never allow bootstrap claim to take over or promote an existing user account
-  if (s.users.some((u) => u.email === email)) {
-    res.status(409).json({
-      error: 'An account with this email already exists. Bootstrap requires a dedicated new administrator email.',
-    });
-    return;
-  }
-
-  const user: StoredUser = {
-    id: crypto.randomUUID(),
-    email,
-    passwordHash: hashPassword(password),
-    fullName,
-    role: 'super_admin',
-    accountType: 'business',
-    companyName: `${SERVER_BRAND.companyName} Courier HQ`,
-    country: 'NL',
-    assignedFacilityCode: 'AMS-IDC-01',
-    negotiatedDiscountPct: 0,
-    emailVerified: true,
-    notificationPrefs: { email: true, sms: false, inApp: true },
-    createdAt: new Date().toISOString(),
-  };
-  s.users.push(user);
-  s.adminClaimed = true;
-  store.addAudit({
-    actorId: user.id,
-    actorEmail: user.email,
+  await addAuditLogRepo({
+    actorId: outcome.user.id,
+    actorEmail: outcome.user.email,
     actorRole: 'super_admin',
     action: 'ADMIN_BOOTSTRAP_CLAIMED',
-    target: user.email,
+    target: outcome.user.email,
     details: 'Initial Super Admin account claimed via verified bootstrap secret.',
     ip: req.ip || 'unknown',
   });
 
-  const token = signAuthToken({ sub: user.id, email: user.email, role: user.role });
-  res.status(201).json({ token, user: store.toPublicUser(user) });
-});
+  res.status(201).json({ token: outcome.token, user: outcome.user });
+}));
 
-app.post('/api/auth/register', requirePersistenceAvailable, rateLimit('auth_register', 15, 60_000), async (req, res) => {
+app.post('/api/auth/register', requirePersistenceAvailable, rateLimit('auth_register', 15, 60_000), asyncHandler(async (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const fullName = sanitizeText(req.body?.fullName, 100);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -490,74 +500,48 @@ app.post('/api/auth/register', requirePersistenceAvailable, rateLimit('auth_regi
     return;
   }
 
-  const s = store.getState();
-  if (s.users.some((u) => u.email === email)) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
+  // Strictly ignore any client-supplied role/privilege fields: public signup ALWAYS creates 'customer'.
+  const outcome = await registerCustomerRepo({
+    email,
+    fullName,
+    password,
+    accountType,
+    companyName,
+    phone,
+    country,
+  });
+
+  if (!outcome.ok || !outcome.user || !outcome.token) {
+    res.status(outcome.statusCode).json({ error: outcome.error || 'Registration failed.' });
     return;
   }
 
-  const nowIso = new Date().toISOString();
-  const newUser: StoredUser = {
-    id: crypto.randomUUID(),
-    email,
-    passwordHash: hashPassword(password),
-    fullName,
-    role: 'customer',
-    accountType,
-    companyName: accountType === 'business' ? companyName || `${fullName} Logistics` : companyName,
-    phone,
-    country,
-    negotiatedDiscountPct: accountType === 'business' ? 10 : 0,
-    emailVerified: false,
-    notificationPrefs: { email: true, sms: false, inApp: true },
-    deliveryPreferences: {
-      signatureRequired: true,
-      safeDropAllowed: false,
-      preferredWindow: '09:00 – 13:00 Local',
-      deliveryInstructions: '',
-    },
-    apiReadyKeyPrefix: accountType === 'business' ? `nc_live_${crypto.randomBytes(4).toString('hex')}` : undefined,
-    createdAt: nowIso,
-  };
-
-  const verificationRaw = generateOpaqueToken(24);
-  s.emailVerificationTokens.push({
-    id: crypto.randomUUID(),
-    userId: newUser.id,
-    email: newUser.email,
-    tokenHash: hashOpaqueToken(verificationRaw),
-    expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
-    createdAt: nowIso,
-  });
-
-  s.users.push(newUser);
   await dispatchTransactionalNotification({
-    userId: newUser.id,
-    email: newUser.email,
-    phone: newUser.phone,
-    prefs: newUser.notificationPrefs,
+    userId: outcome.user.id,
+    email: outcome.user.email,
+    phone: outcome.user.phone,
+    prefs: outcome.user.notificationPrefs,
     subject: `Welcome to ${SERVER_BRAND.companyName} Courier Network`,
     body:
       accountType === 'business'
-        ? `Your Business Account is ready. Verify your email using verification code ${verificationRaw.slice(0, 12)} in account settings when email delivery is configured.`
+        ? `Your Business Account is ready. Verify your email using verification code ${outcome.verificationCodePreview} in account settings when email delivery is configured.`
         : 'Your customer portal is ready for parcel bookings, printable labels, customs PDFs, and live tracking.',
   });
 
-  store.addAudit({
-    actorId: newUser.id,
-    actorEmail: newUser.email,
+  await addAuditLogRepo({
+    actorId: outcome.user.id,
+    actorEmail: outcome.user.email,
     actorRole: 'customer',
     action: 'USER_REGISTERED',
-    target: newUser.email,
+    target: outcome.user.email,
     details: `Registered ${accountType} account.`,
     ip: req.ip || 'unknown',
   });
 
-  const token = signAuthToken({ sub: newUser.id, email: newUser.email, role: newUser.role });
-  res.status(201).json({ token, user: store.toPublicUser(newUser) });
-});
+  res.status(201).json({ token: outcome.token, user: outcome.user });
+}));
 
-app.post('/api/auth/login', requirePersistenceAvailable, rateLimit('auth_login', 25, 60_000), (req, res) => {
+app.post('/api/auth/login', requirePersistenceAvailable, rateLimit('auth_login', 25, 60_000), asyncHandler(async (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const ip = req.ip || 'unknown';
@@ -566,7 +550,7 @@ app.post('/api/auth/login', requirePersistenceAvailable, rateLimit('auth_login',
     return;
   }
 
-  const throttle = checkLoginThrottle(ip, email);
+  const throttle = await checkLoginThrottleAsync(ip, email);
   if (!throttle.allowed) {
     res.setHeader('Retry-After', String(throttle.retryAfterSec || 900));
     res.status(429).json({
@@ -575,39 +559,38 @@ app.post('/api/auth/login', requirePersistenceAvailable, rateLimit('auth_login',
     return;
   }
 
-  const user = store.getState().users.find((u) => u.email === email);
-  if (!user || !verifyPassword(password, user.passwordHash)) {
-    recordFailedLogin(ip, email);
-    store.addAudit({
+  const outcome = await authenticateUserRepo({ email, password });
+  if (!outcome.ok || !outcome.user || !outcome.token) {
+    await recordFailedLoginAsync(ip, email);
+    await addAuditLogRepo({
       actorId: 'anonymous',
       actorEmail: email,
       actorRole: 'anonymous',
       action: 'USER_LOGIN_FAILED',
       target: email,
-      details: 'Invalid credentials submitted.',
+      details: outcome.error || 'Invalid credentials submitted.',
       ip,
     });
-    res.status(401).json({ error: 'Invalid email or password.' });
+    res.status(outcome.statusCode).json({ error: outcome.error || 'Invalid email or password.' });
     return;
   }
 
-  clearFailedLogin(ip, email);
-  store.addAudit({
-    actorId: user.id,
-    actorEmail: user.email,
-    actorRole: user.role,
+  await clearFailedLoginAsync(ip, email);
+  await addAuditLogRepo({
+    actorId: outcome.user.id,
+    actorEmail: outcome.user.email,
+    actorRole: outcome.user.role,
     action: 'USER_LOGIN',
-    target: user.email,
+    target: outcome.user.email,
     details: 'Authenticated via credentials.',
     ip,
   });
-  const token = signAuthToken({ sub: user.id, email: user.email, role: user.role });
-  res.json({ token, user: store.toPublicUser(user) });
-});
+  res.json({ token: outcome.token, user: outcome.user });
+}));
 
-app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
-  await revokeToken(req.authUser!.jti, req.authUser!.exp);
-  store.addAudit({
+app.post('/api/auth/logout', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  await revokeToken(req.authUser!.jti, req.authUser!.exp, req.authUser!.sub);
+  await addAuditLogRepo({
     actorId: req.authUser!.sub,
     actorEmail: req.authUser!.email,
     actorRole: req.authUser!.role,
@@ -617,29 +600,17 @@ app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res)
     ip: req.ip || 'unknown',
   });
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/auth/password-reset/request', requirePersistenceAvailable, rateLimit('auth_reset', 8, 60_000), async (req, res) => {
+app.post('/api/auth/password-reset/request', requirePersistenceAvailable, rateLimit('auth_reset', 8, 60_000), asyncHandler(async (req, res) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   if (!isValidEmail(email)) {
     res.status(400).json({ error: 'Valid email address is required.' });
     return;
   }
-  const s = store.getState();
-  const user = s.users.find((u) => u.email === email);
-  if (user) {
-    const rawToken = generateOpaqueToken(24);
-    const now = Date.now();
-    s.passwordResetTokens.push({
-      id: crypto.randomUUID(),
-      userId: user.id,
-      email: user.email,
-      tokenHash: hashOpaqueToken(rawToken),
-      expiresAt: new Date(now + 60 * 60_000).toISOString(),
-      createdAt: new Date(now).toISOString(),
-    });
-    store.save();
 
+  const { user, rawToken } = await createPasswordResetRequestRepo(email);
+  if (user && rawToken) {
     await dispatchTransactionalNotification({
       userId: user.id,
       email: user.email,
@@ -648,7 +619,7 @@ app.post('/api/auth/password-reset/request', requirePersistenceAvailable, rateLi
       body: `Use this one-time reset token within 60 minutes: ${rawToken}. If you did not request this, ignore this message.`,
     });
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: user.id,
       actorEmail: user.email,
       actorRole: user.role,
@@ -663,9 +634,9 @@ app.post('/api/auth/password-reset/request', requirePersistenceAvailable, rateLi
     ok: true,
     message: 'If an account matches this email, a password reset token has been dispatched.',
   });
-});
+}));
 
-app.post('/api/auth/password-reset/confirm', requirePersistenceAvailable, rateLimit('auth_reset', 10, 60_000), (req, res) => {
+app.post('/api/auth/password-reset/confirm', requirePersistenceAvailable, rateLimit('auth_reset', 10, 60_000), asyncHandler(async (req, res) => {
   const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
   const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
   if (!token || newPassword.length < 8) {
@@ -673,40 +644,29 @@ app.post('/api/auth/password-reset/confirm', requirePersistenceAvailable, rateLi
     return;
   }
 
-  const s = store.getState();
-  const hashed = hashOpaqueToken(token);
-  const nowMs = Date.now();
-  const rec = s.passwordResetTokens.find(
-    (r) => r.tokenHash === hashed && !r.usedAt && new Date(r.expiresAt).getTime() > nowMs
-  );
-  if (!rec) {
-    res.status(400).json({ error: 'Password reset token is invalid or expired.' });
+  const outcome = await confirmPasswordResetRepo(token, newPassword);
+  if (!outcome.ok) {
+    res.status(outcome.statusCode).json({ error: outcome.error || 'Password reset failed.' });
     return;
   }
 
-  const user = s.users.find((u) => u.id === rec.userId);
-  if (!user) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
+  if (outcome.user) {
+    await addAuditLogRepo({
+      actorId: outcome.user.id,
+      actorEmail: outcome.user.email,
+      actorRole: outcome.user.role,
+      action: 'PASSWORD_RESET_COMPLETED',
+      target: outcome.user.email,
+      details: 'Password updated via verified reset token.',
+      ip: req.ip || 'unknown',
+    });
   }
-
-  user.passwordHash = hashPassword(newPassword);
-  rec.usedAt = new Date().toISOString();
-  store.addAudit({
-    actorId: user.id,
-    actorEmail: user.email,
-    actorRole: user.role,
-    action: 'PASSWORD_RESET_COMPLETED',
-    target: user.email,
-    details: 'Password updated via verified reset token.',
-    ip: req.ip || 'unknown',
-  });
   res.json({ ok: true, message: 'Password updated. You may now sign in.' });
-});
+}));
 
 app.post('/api/auth/demo-customer', requirePersistenceAvailable, rateLimit('auth_demo', 20, 60_000), (req, res) => {
-  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEMO_ACCOUNTS !== 'true') {
-    res.status(403).json({ error: 'Demo customer accounts are disabled in production.' });
+  if (process.env.NODE_ENV === 'production' || isSupabaseConfigured()) {
+    res.status(403).json({ error: 'Demo customer accounts are disabled in production and Supabase mode.' });
     return;
   }
   const mode = req.body?.mode === 'business' ? 'business' : 'individual';
@@ -720,100 +680,95 @@ app.post('/api/auth/demo-customer', requirePersistenceAvailable, rateLimit('auth
   res.json({ token, user: store.toPublicUser(user), demoSession: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-  const user = store.getState().users.find((u) => u.id === req.authUser!.sub);
+app.get('/api/auth/me', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const user = await getUserByIdRepo(req.authUser!.sub);
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
     return;
   }
-  res.json({ user: store.toPublicUser(user) });
-});
+  res.json({ user });
+}));
 
-app.patch('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const user = s.users.find((u) => u.id === req.authUser!.sub);
-  if (!user) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
-  }
-  if (req.body?.fullName) user.fullName = sanitizeText(req.body.fullName, 100);
-  if (typeof req.body?.companyName === 'string') user.companyName = sanitizeText(req.body.companyName, 120);
-  if (typeof req.body?.phone === 'string') user.phone = sanitizeText(req.body.phone, 40);
-  if (typeof req.body?.country === 'string') user.country = sanitizeText(req.body.country, 4).toUpperCase();
+app.patch('/api/auth/profile', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const updates: Parameters<typeof updateUserProfileRepo>[1] = {};
+  if (req.body?.fullName) updates.fullName = sanitizeText(req.body.fullName, 100);
+  if (typeof req.body?.companyName === 'string') updates.companyName = sanitizeText(req.body.companyName, 120);
+  if (typeof req.body?.phone === 'string') updates.phone = sanitizeText(req.body.phone, 40);
+  if (typeof req.body?.country === 'string') updates.country = sanitizeText(req.body.country, 4).toUpperCase();
   if (req.body?.notificationPrefs) {
-    user.notificationPrefs = {
+    updates.notificationPrefs = {
       email: Boolean(req.body.notificationPrefs.email),
       sms: Boolean(req.body.notificationPrefs.sms),
       inApp: Boolean(req.body.notificationPrefs.inApp),
     };
   }
   if (req.body?.deliveryPreferences) {
-    user.deliveryPreferences = {
+    updates.deliveryPreferences = {
       signatureRequired: Boolean(req.body.deliveryPreferences.signatureRequired),
       safeDropAllowed: Boolean(req.body.deliveryPreferences.safeDropAllowed),
       preferredWindow: sanitizeText(req.body.deliveryPreferences.preferredWindow, 40) || '09:00 – 13:00 Local',
       deliveryInstructions: sanitizeText(req.body.deliveryPreferences.deliveryInstructions, 200),
     };
   }
-  store.save();
-  res.json({ user: store.toPublicUser(user) });
-});
-
-app.get('/api/auth/export-data', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const user = s.users.find((u) => u.id === req.authUser!.sub);
+  const user = await updateUserProfileRepo(req.authUser!.sub, updates);
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
     return;
   }
-  const uid = user.id;
+  res.json({ user });
+}));
+
+app.get('/api/auth/export-data', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const uid = req.authUser!.sub;
+  const [user, shipmentFeed, invoices, addresses, tickets] = await Promise.all([
+    getUserByIdRepo(uid),
+    listShipmentsForActor({ userId: uid, role: 'customer', isStaff: false }),
+    listInvoicesForActorRepo(uid, false),
+    listAddressesRepo(uid),
+    listTicketsRepo(uid, false),
+  ]);
+  if (!user) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
   res.json({
     exportedAt: new Date().toISOString(),
     gdprNotice: 'Personal data export under GDPR Article 20.',
-    profile: store.toPublicUser(user),
-    shipments: s.shipments.filter((x) => x.customerId === uid).map(sanitizeCustomerShipmentRecord),
-    invoices: s.invoices.filter((x) => x.customerId === uid),
-    addresses: s.addresses.filter((x) => x.customerId === uid),
-    tickets: s.tickets.filter((x) => x.customerId === uid),
+    profile: user,
+    shipments: shipmentFeed.shipments.map(sanitizeCustomerShipmentRecord),
+    invoices,
+    addresses,
+    tickets,
   });
-});
+}));
 
 // ============================================================================
 // CUSTOMER SHIPMENTS, BULK CSV, INVOICES, PICKUPS, ADDRESSES, SUPPORT
 // ============================================================================
 
-app.get('/api/shipments', requireAuth, requirePersistenceAvailable, async (req: AuthenticatedRequest, res) => {
+app.get('/api/shipments', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
   const search = sanitizeText(req.query?.search, 120) || undefined;
-  try {
-    const { shipments, dataSource } = await listShipmentsForActor({
-      userId: auth.sub,
-      role: auth.role,
-      isStaff: isStaffRole(auth.role),
-      search,
-    });
-    res.json({ shipments, dataSource });
-  } catch (err: unknown) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to retrieve shipments.',
-    });
-  }
-});
+  const { shipments, dataSource } = await listShipmentsForActor({
+    userId: auth.sub,
+    role: auth.role,
+    isStaff: isStaffRole(auth.role),
+    search,
+  });
+  res.json({ shipments, dataSource });
+}));
 
 async function createShipmentFromPayload(
   body: Record<string, unknown>,
-  user: StoredUser,
+  user: PublicUserProfile,
   ip: string,
   options?: { idempotencyKey?: string; skipTermsCheck?: boolean }
 ): Promise<{ shipment?: ShipmentRecord; duplicate?: boolean; error?: string }> {
-  const s = store.getState();
   const rawIdempotencyKey =
     sanitizeText(options?.idempotencyKey || body.idempotencyKey, 120) || undefined;
 
   if (rawIdempotencyKey) {
-    const existing = s.shipments.find(
-      (sh) => sh.customerId === user.id && sh.idempotencyKey === rawIdempotencyKey
-    );
+    const existing = await checkShipmentIdempotencyRepo(user.id, rawIdempotencyKey);
     if (existing) {
       return { shipment: existing, duplicate: true };
     }
@@ -827,6 +782,13 @@ async function createShipmentFromPayload(
       };
     }
   }
+
+  const [rateConfigs, zoneConfigs, complianceRule, { facilities }] = await Promise.all([
+    listRatesRepo(),
+    listZonesRepo(),
+    getComplianceRuleRepo(),
+    listFacilitiesFromRepo(),
+  ]);
 
   const senderCountry = sanitizeText(body.senderCountry, 4).toUpperCase() || user.country || 'DE';
   const recipientCountry = sanitizeText(body.recipientCountry, 4).toUpperCase() || 'US';
@@ -878,7 +840,7 @@ async function createShipmentFromPayload(
     : 'DAP') as ShipmentRecord['incoterms'];
 
   const lowerDesc = description.toLowerCase();
-  for (const kw of s.complianceRule.prohibitedKeywords) {
+  for (const kw of complianceRule.prohibitedKeywords) {
     if (lowerDesc.includes(kw.toLowerCase())) {
       return { error: `Shipment blocked by compliance screening: prohibited goods keyword "${kw}".` };
     }
@@ -901,9 +863,9 @@ async function createShipmentFromPayload(
       isBusinessAccount: user.accountType === 'business',
       negotiatedDiscountPct: user.negotiatedDiscountPct,
     },
-    s.rateConfigs,
-    s.zoneConfigs,
-    s.complianceRule
+    rateConfigs,
+    zoneConfigs,
+    complianceRule
   );
 
   const quote = quotes[0];
@@ -920,9 +882,9 @@ async function createShipmentFromPayload(
   const trackingNumber = generateTrackingNumber(senderCountry, recipientCountry);
   const trackingToken = trackingNumber.split('-')[2] || trackingNumber.slice(-10);
   const originFacilityCode =
-    sanitizeText(body.originFacilityCode, 20) || resolveFacilityCodeForCountry(senderCountry);
+    sanitizeText(body.originFacilityCode, 20) || resolveFacilityCodeForCountry(facilities, senderCountry);
   const destinationFacilityCode =
-    sanitizeText(body.destinationFacilityCode, 20) || resolveFacilityCodeForCountry(recipientCountry);
+    sanitizeText(body.destinationFacilityCode, 20) || resolveFacilityCodeForCountry(facilities, recipientCountry);
   const barcodePayload = `LBZ|${senderCountry}${recipientCountry}|${trackingToken}|${originFacilityCode}|${destinationFacilityCode}|${quote.methodId.toUpperCase().slice(0, 3)}`;
   const shouldSchedulePickup = Boolean(body.schedulePickup) && collectionMethod === 'pickup';
   const initialStatus: ShipmentStatus = shouldSchedulePickup ? 'Collection scheduled' : 'Shipment booking';
@@ -1022,8 +984,7 @@ async function createShipmentFromPayload(
     ],
   };
 
-  s.shipments.unshift(shipment);
-  s.invoices.unshift({
+  const invoice: InvoiceRecord = {
     id: invoiceId,
     invoiceNumber: `INV-2026-${crypto.randomInt(2000, 9999)}`,
     shipmentId,
@@ -1045,28 +1006,44 @@ async function createShipmentFromPayload(
     status: 'unpaid',
     paymentMode: 'Pending Payment',
     issuedAt: nowIso,
-  });
+  };
 
-  if (shouldSchedulePickup) {
-    const pickup = {
-      id: crypto.randomUUID(),
-      pickupCode: `PKP-${crypto.randomInt(1000, 9999)}`,
-      customerId: user.id,
-      shipmentId,
-      trackingNumber,
-      companyOrName: shipment.senderCompany || shipment.senderName,
-      address: shipment.senderAddress,
-      city: shipment.senderCity,
-      country: shipment.senderCountry,
-      pickupDate: sanitizeText(body.pickupDate, 20) || addDaysIso(1).slice(0, 10),
-      timeWindow: sanitizeText(body.pickupWindow, 40) || '09:00 – 13:00 Local',
-      packageCount: quantity,
-      totalWeightKg: quote.actualWeightKg,
-      status: 'scheduled' as const,
-      createdAt: nowIso,
-    };
-    s.pickups.unshift(pickup);
-    await syncPickupToSupabase(pickup);
+  const pickup = shouldSchedulePickup
+    ? {
+        id: crypto.randomUUID(),
+        pickupCode: `PKP-${crypto.randomInt(1000, 9999)}`,
+        customerId: user.id,
+        shipmentId,
+        trackingNumber,
+        companyOrName: shipment.senderCompany || shipment.senderName,
+        address: shipment.senderAddress,
+        city: shipment.senderCity,
+        country: shipment.senderCountry,
+        pickupDate: sanitizeText(body.pickupDate, 20) || addDaysIso(1).slice(0, 10),
+        timeWindow: sanitizeText(body.pickupWindow, 40) || '09:00 – 13:00 Local',
+        packageCount: quantity,
+        totalWeightKg: quote.actualWeightKg,
+        status: 'scheduled' as const,
+        createdAt: nowIso,
+      }
+    : undefined;
+
+  if (getSupabaseAdminClient()) {
+    await ensureCustomerRecordForUser(user);
+    shipment.dataSource = await syncCreatedShipmentToSupabase(shipment);
+    await persistCreatedInvoiceToSupabase(invoice);
+    if (pickup) {
+      await createPickupRepo(pickup);
+    }
+  } else {
+    const s = store.getState();
+    shipment.dataSource = 'local_demo_store';
+    s.shipments.unshift(shipment);
+    s.invoices.unshift(invoice);
+    if (pickup) {
+      s.pickups.unshift(pickup);
+    }
+    store.save();
   }
 
   await dispatchTransactionalNotification({
@@ -1079,7 +1056,7 @@ async function createShipmentFromPayload(
     trackingNumber,
   });
 
-  store.addAudit({
+  await addAuditLogRepo({
     actorId: user.id,
     actorEmail: user.email,
     actorRole: user.role,
@@ -1092,9 +1069,8 @@ async function createShipmentFromPayload(
   return { shipment };
 }
 
-app.post('/api/shipments', requireAuth, requirePersistenceAvailable, rateLimit('create_shipment', 30, 60_000), async (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const user = s.users.find((u) => u.id === req.authUser!.sub);
+app.post('/api/shipments', requirePersistenceAvailable, requireAuth, rateLimit('create_shipment', 30, 60_000), asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const user = await getUserByIdRepo(req.authUser!.sub);
   if (!user) {
     res.status(404).json({ error: 'User not found.' });
     return;
@@ -1105,25 +1081,23 @@ app.post('/api/shipments', requireAuth, requirePersistenceAvailable, rateLimit('
     res.status(400).json({ error: result.error || 'Unable to create shipment.' });
     return;
   }
+  const dataSource = result.shipment.dataSource || (getSupabaseAdminClient() ? 'supabase_postgresql' : 'local_demo_store');
   if (result.duplicate) {
     res.status(200).json({
       shipment: user.role === 'customer' ? sanitizeCustomerShipmentRecord(result.shipment) : result.shipment,
-      dataSource: result.shipment.dataSource || 'local_demo_store',
+      dataSource,
       idempotentReplay: true,
     });
     return;
   }
-  const dataSource = await syncCreatedShipmentToSupabase(result.shipment);
-  result.shipment.dataSource = dataSource;
   res.status(201).json({
     shipment: user.role === 'customer' ? sanitizeCustomerShipmentRecord(result.shipment) : result.shipment,
     dataSource,
   });
-});
+}));
 
-app.post('/api/shipments/bulk', requireAuth, requirePersistenceAvailable, rateLimit('bulk_shipment', 10, 60_000), async (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const user = s.users.find((u) => u.id === req.authUser!.sub);
+app.post('/api/shipments/bulk', requirePersistenceAvailable, requireAuth, rateLimit('bulk_shipment', 10, 60_000), asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const user = await getUserByIdRepo(req.authUser!.sub);
   if (!user) {
     res.status(404).json({ error: 'User not found.' });
     return;
@@ -1140,39 +1114,34 @@ app.post('/api/shipments/bulk', requireAuth, requirePersistenceAvailable, rateLi
       skipTermsCheck: Boolean(req.body?.termsAccepted),
     });
     if (out.shipment) {
-      out.shipment.dataSource = await syncCreatedShipmentToSupabase(out.shipment);
       created.push(user.role === 'customer' ? sanitizeCustomerShipmentRecord(out.shipment) : out.shipment);
     } else {
       errors.push({ rowIndex: idx + 1, error: out.error || 'Invalid row' });
     }
   }
   res.status(201).json({ created, errors });
-});
+}));
 
-app.get('/api/invoices', requireAuth, requirePersistenceAvailable, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.get('/api/invoices', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
   if (auth.role === 'delivery_driver' || auth.role === 'collection_courier') {
     res.status(403).json({ error: 'Field drivers and collection couriers cannot access billing invoices.' });
     return;
   }
-  const invoices = isPortalAdminRole(auth.role)
-    ? s.invoices
-    : s.invoices.filter((inv) => inv.customerId === auth.sub);
+  const invoices = await listInvoicesForActorRepo(auth.sub, isPortalAdminRole(auth.role));
   res.json({ invoices });
-});
+}));
 
-app.post('/api/invoices/:id/pay', requireAuth, (_req: AuthenticatedRequest, res) => {
+app.post('/api/invoices/:id/pay', requirePersistenceAvailable, requireAuth, (_req: AuthenticatedRequest, res) => {
   res.status(410).json({
     error:
       'Direct instant invoice settlement is disabled. Use POST /api/payments/checkout for verified payment gateway processing or corporate wire reconciliation.',
   });
 });
 
-app.post('/api/payments/checkout', requireAuth, requirePersistenceAvailable, rateLimit('payments', 15, 60_000), async (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.post('/api/payments/checkout', requirePersistenceAvailable, requireAuth, rateLimit('payments', 15, 60_000), asyncHandler(async (req: AuthenticatedRequest, res) => {
   const invoiceId = sanitizeText(req.body?.invoiceId, 80);
-  const invoice = s.invoices.find((i) => i.id === invoiceId);
+  const invoice = await getInvoiceByIdRepo(invoiceId);
   if (!invoice) {
     res.status(404).json({ error: 'Invoice not found.' });
     return;
@@ -1182,13 +1151,13 @@ app.post('/api/payments/checkout', requireAuth, requirePersistenceAvailable, rat
     return;
   }
 
-  const shipment = s.shipments.find((sh) => sh.id === invoice.shipmentId);
+  const foundShipment = await findShipmentByIdRepo(invoice.shipmentId);
   const originUrl = req.headers.origin || CANONICAL_ORIGIN;
   const idempotencyKey = sanitizeText(req.header('Idempotency-Key') || req.body?.idempotencyKey, 120) || undefined;
 
   const outcome = await createPaymentCheckoutSession({
     invoice,
-    shipment,
+    shipment: foundShipment.shipment || undefined,
     originUrl,
     idempotencyKey,
   });
@@ -1198,7 +1167,7 @@ app.post('/api/payments/checkout', requireAuth, requirePersistenceAvailable, rat
     return;
   }
 
-  store.addAudit({
+  await addAuditLogRepo({
     actorId: req.authUser!.sub,
     actorEmail: req.authUser!.email,
     actorRole: req.authUser!.role,
@@ -1208,15 +1177,16 @@ app.post('/api/payments/checkout', requireAuth, requirePersistenceAvailable, rat
     ip: req.ip || 'unknown',
   });
 
+  const latestInvoice = (await getInvoiceByIdRepo(invoiceId)) || invoice;
   res.json({
     checkoutUrl: outcome.checkoutUrl,
     sessionId: outcome.sessionId,
     payment: outcome.payment,
-    invoice,
+    invoice: latestInvoice,
   });
-});
+}));
 
-app.post('/api/webhooks/payments/:provider', async (req, res) => {
+app.post('/api/webhooks/payments/:provider', requirePersistenceAvailable, asyncHandler(async (req, res) => {
   const rawReq = req as RequestWithRawBody;
   const rawBuf = rawReq.rawBodyBuffer || Buffer.from(JSON.stringify(req.body || {}), 'utf8');
   const provider = sanitizeText(req.params.provider, 30).toLowerCase();
@@ -1239,16 +1209,15 @@ app.post('/api/webhooks/payments/:provider', async (req, res) => {
   }
 
   res.status(outcome.statusCode).json({ ok: outcome.ok, message: outcome.message, duplicate: outcome.duplicate });
-});
+}));
 
 app.post(
   '/api/admin/invoices/:id/settle-offline',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'finance_officer']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const invoice = s.invoices.find((i) => i.id === req.params.id);
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const invoice = await getInvoiceByIdRepo(req.params.id);
     if (!invoice) {
       res.status(404).json({ error: 'Invoice not found.' });
       return;
@@ -1274,33 +1243,25 @@ app.post(
       userId: invoice.customerId,
       email: invoice.customerEmail,
       subject: `Corporate Payment Reconciled: ${invoice.invoiceNumber}`,
-      body: `${invoice.paymentMode} verified for shipment ${invoice.trackingNumber}.`,
+      body: `${out.invoice?.paymentMode || method} verified for shipment ${invoice.trackingNumber}.`,
       trackingNumber: invoice.trackingNumber,
     });
     res.json({ invoice: out.invoice });
-  }
+  })
 );
 
-app.get('/api/pickups', requireAuth, requirePersistenceAvailable, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.get('/api/pickups', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
-  if (auth.role === 'collection_courier') {
-    res.json({ pickups: s.pickups.filter((p) => p.assignedCourierId === auth.sub) });
-    return;
-  }
   if (auth.role === 'delivery_driver') {
     res.status(403).json({ error: 'Delivery drivers do not access origin collection pickups.' });
     return;
   }
-  const pickups = isPortalAdminRole(auth.role)
-    ? s.pickups
-    : s.pickups.filter((p) => p.customerId === auth.sub);
+  const pickups = await listPickupsForActorRepo(auth.sub, auth.role);
   res.json({ pickups });
-});
+}));
 
-app.post('/api/pickups', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const user = s.users.find((u) => u.id === req.authUser!.sub);
+app.post('/api/pickups', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const user = await getUserByIdRepo(req.authUser!.sub);
   if (!user) {
     res.status(404).json({ error: 'User not found.' });
     return;
@@ -1314,8 +1275,9 @@ app.post('/api/pickups', requireAuth, (req: AuthenticatedRequest, res) => {
     res.status(400).json({ error: 'Address and city are required.' });
     return;
   }
-  const pickup = {
-    id: `pk_${crypto.randomUUID().slice(0, 8)}`,
+  await ensureCustomerRecordForUser(user);
+  const pickup = await createPickupRepo({
+    id: crypto.randomUUID(),
     pickupCode: `PKP-${crypto.randomInt(1000, 9999)}`,
     customerId: user.id,
     trackingNumber: sanitizeText(req.body?.trackingNumber, 40) || undefined,
@@ -1327,21 +1289,18 @@ app.post('/api/pickups', requireAuth, (req: AuthenticatedRequest, res) => {
     timeWindow,
     packageCount: Math.max(1, Math.round(sanitizePositiveNumber(req.body?.packageCount, 1, 500))),
     totalWeightKg: sanitizePositiveNumber(req.body?.totalWeightKg, 5, 20000),
-    status: 'scheduled' as const,
+    status: 'scheduled',
     createdAt: new Date().toISOString(),
-  };
-  s.pickups.unshift(pickup);
-  store.save();
+  });
   res.status(201).json({ pickup });
-});
+}));
 
-app.get('/api/addresses', requireAuth, (req: AuthenticatedRequest, res) => {
-  const addresses = store.getState().addresses.filter((a) => a.customerId === req.authUser!.sub);
+app.get('/api/addresses', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const addresses = await listAddressesRepo(req.authUser!.sub);
   res.json({ addresses });
-});
+}));
 
-app.post('/api/addresses', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.post('/api/addresses', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const label = sanitizeText(req.body?.label, 60);
   const contactName = sanitizeText(req.body?.contactName, 100);
   const street = sanitizeText(req.body?.street, 180);
@@ -1351,11 +1310,15 @@ app.post('/api/addresses', requireAuth, (req: AuthenticatedRequest, res) => {
     res.status(400).json({ error: 'Label, contact name, street, and city are required.' });
     return;
   }
-  const address = {
-    id: `adr_${crypto.randomUUID().slice(0, 8)}`,
+  const user = await getUserByIdRepo(req.authUser!.sub);
+  if (user) {
+    await ensureCustomerRecordForUser(user);
+  }
+  const address = await createAddressRepo({
+    id: crypto.randomUUID(),
     customerId: req.authUser!.sub,
     label,
-    kind: req.body?.kind === 'origin' ? ('origin' as const) : ('recipient' as const),
+    kind: req.body?.kind === 'origin' ? 'origin' : 'recipient',
     contactName,
     company: sanitizeText(req.body?.company, 120),
     street,
@@ -1365,37 +1328,26 @@ app.post('/api/addresses', requireAuth, (req: AuthenticatedRequest, res) => {
     phone: sanitizeText(req.body?.phone, 40),
     email: sanitizeText(req.body?.email, 160),
     isDefault: Boolean(req.body?.isDefault),
-  };
-  s.addresses.unshift(address);
-  store.save();
+  });
   res.status(201).json({ address });
-});
+}));
 
-app.delete('/api/addresses/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const idx = s.addresses.findIndex(
-    (a) => a.id === req.params.id && a.customerId === req.authUser!.sub
-  );
-  if (idx === -1) {
+app.delete('/api/addresses/:id', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const deleted = await deleteAddressRepo(req.params.id, req.authUser!.sub);
+  if (!deleted) {
     res.status(404).json({ error: 'Address not found.' });
     return;
   }
-  s.addresses.splice(idx, 1);
-  store.save();
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.get('/api/tickets', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
-  const tickets = isStaffRole(auth.role)
-    ? s.tickets
-    : s.tickets.filter((t) => t.customerId === auth.sub);
+  const tickets = await listTicketsRepo(auth.sub, isStaffRole(auth.role));
   res.json({ tickets });
-});
+}));
 
-app.post('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.post('/api/tickets', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const subject = sanitizeText(req.body?.subject, 160);
   const message = sanitizeText(req.body?.message, 2000);
   if (!subject || message.length < 10) {
@@ -1409,8 +1361,12 @@ app.post('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
     ? String(req.body?.priority)
     : 'normal') as 'normal' | 'high' | 'urgent';
 
-  const ticket = {
-    id: `tkt_${crypto.randomUUID().slice(0, 8)}`,
+  const user = await getUserByIdRepo(req.authUser!.sub);
+  if (user) {
+    await ensureCustomerRecordForUser(user);
+  }
+  const ticket = await createTicketRepo({
+    id: crypto.randomUUID(),
     ticketCode: `SUP-${crypto.randomInt(5000, 9999)}`,
     customerId: req.authUser!.sub,
     customerEmail: req.authUser!.email,
@@ -1419,188 +1375,78 @@ app.post('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
     subject,
     message,
     priority,
-    status: 'open' as const,
+    status: 'open',
     createdAt: new Date().toISOString(),
     responses: [],
-  };
-  s.tickets.unshift(ticket);
-  store.save();
+  });
   res.status(201).json({ ticket });
-});
+}));
 
-app.post('/api/tickets/:id/reply', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  const ticket = s.tickets.find((t) => t.id === req.params.id);
-  if (!ticket) {
-    res.status(404).json({ error: 'Ticket not found.' });
-    return;
-  }
+app.post('/api/tickets/:id/reply', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
-  if (ticket.customerId !== auth.sub && !isStaffRole(auth.role)) {
-    res.status(403).json({ error: 'Access denied.' });
-    return;
-  }
   const message = sanitizeText(req.body?.message, 2000);
   if (!message) {
     res.status(400).json({ error: 'Reply message is required.' });
     return;
   }
-  const actor = s.users.find((u) => u.id === auth.sub);
-  ticket.responses.push({
-    id: `resp_${crypto.randomUUID().slice(0, 8)}`,
-    authorName: actor?.fullName || auth.email,
-    authorRole: auth.role,
+  const actor = await getUserByIdRepo(auth.sub);
+  const outcome = await replyTicketRepo({
+    ticketId: req.params.id,
+    actorId: auth.sub,
+    actorName: actor?.fullName || auth.email,
+    actorRole: auth.role,
+    isStaff: isStaffRole(auth.role),
     message,
-    timestamp: new Date().toISOString(),
   });
-  if (isStaffRole(auth.role) && ticket.status === 'open') {
-    ticket.status = 'in_review';
+  if (!outcome.ok || !outcome.ticket) {
+    res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to save reply.' });
+    return;
   }
-  store.save();
-  res.json({ ticket });
-});
+  res.json({ ticket: outcome.ticket });
+}));
 
-app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
-  const notifications = store
-    .getState()
-    .notifications.filter((n) => n.userId === req.authUser!.sub);
+app.get('/api/notifications', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  const notifications = await listNotificationsRepo(req.authUser!.sub);
   res.json({ notifications });
-});
+}));
 
-app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
-  s.notifications.forEach((n) => {
-    if (n.userId === req.authUser!.sub) n.read = true;
-  });
-  store.save();
+app.post('/api/notifications/read-all', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  await markNotificationsReadRepo(req.authUser!.sub);
   res.json({ ok: true });
-});
+}));
 
 // ============================================================================
 // INTERNAL COURIER PORTALS & BARCODE SCANNING (RBAC ENFORCED)
 // ============================================================================
 
-app.get('/api/admin/overview', requireAuth, requirePersistenceAvailable, requireRoles(PORTAL_ADMIN_ROLES), (_req, res) => {
-  const s = store.getState();
-  const totalRevenueUsd = s.invoices
-    .filter((i) => i.status === 'paid')
-    .reduce((sum, i) => sum + i.amountUsd, 0);
-  const outstandingUsd = s.invoices
-    .filter((i) => i.status === 'unpaid' || i.status === 'pending')
-    .reduce((sum, i) => sum + i.amountUsd, 0);
-
-  const drivers = s.users
-    .filter((u) => u.role === 'delivery_driver')
-    .map((u) => ({ id: u.id, fullName: u.fullName, email: u.email, facilityCode: u.assignedFacilityCode }));
-
-  const couriers = s.users
-    .filter((u) => u.role === 'collection_courier')
-    .map((u) => ({ id: u.id, fullName: u.fullName, email: u.email, facilityCode: u.assignedFacilityCode }));
-
-  const staffMembers = s.users
-    .filter((u) => isStaffRole(u.role))
-    .map((u) => ({
-      id: u.id,
-      fullName: u.fullName,
-      email: u.email,
-      role: u.role,
-      assignedFacilityCode: u.assignedFacilityCode,
-    }));
-
-  const facilityParcelCounts: Record<string, number> = {};
-  for (const fac of s.facilities) {
-    facilityParcelCounts[fac.code] = 0;
-  }
-  for (const sh of s.shipments) {
-    if (sh.status === 'Delivered' || sh.status === 'Cancelled') continue;
-    const activeCode = sh.currentFacilityCode || sh.originFacilityCode;
-    if (activeCode) {
-      facilityParcelCounts[activeCode] = (facilityParcelCounts[activeCode] || 0) + 1;
-    }
-  }
-
+app.get('/api/admin/overview', requirePersistenceAvailable, requireAuth, requireRoles(PORTAL_ADMIN_ROLES), asyncHandler(async (_req, res) => {
+  const overview = await getAdminOverviewDataRepo();
   res.json({
-    metrics: {
-      totalShipments: s.shipments.length,
-      inTransitCount: s.shipments.filter((sh) => sh.status !== 'Delivered' && sh.status !== 'Cancelled').length,
-      deliveredCount: s.shipments.filter((sh) => sh.status === 'Delivered').length,
-      totalCustomers: s.users.filter((u) => u.role === 'customer').length,
-      activeFacilities: s.facilities.filter((f) => f.active).length,
-      openTickets: s.tickets.filter((t) => t.status !== 'resolved').length,
-      scheduledPickups: s.pickups.filter((p) => p.status === 'scheduled' || p.status === 'assigned').length,
-      totalRevenueUsd: Number(totalRevenueUsd.toFixed(2)),
-      outstandingUsd: Number(outstandingUsd.toFixed(2)),
-    },
-    facilities: s.facilities,
-    drivers,
-    couriers,
-    staffMembers,
-    facilityTransfers: s.facilityTransfers.slice(0, 80),
-    cargoManifests: s.cargoManifests.slice(0, 50),
-    facilityParcelCounts,
-    rates: s.rateConfigs,
-    zones: s.zoneConfigs,
-    complianceRule: s.complianceRule,
+    ...overview,
     integrations: getIntegrationsStatus(),
     paymentProvider: getPaymentProviderConfig(),
     notificationProvider: getNotificationProviderStatus(),
     supabase: getSupabaseConfigStatus(),
   });
-});
+}));
 
 // Dedicated Driver Delivery App assignment feed (strictly scoped to assigned user)
 app.get(
   '/api/driver/assignments',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['delivery_driver', 'collection_courier', 'operations_admin', 'super_admin']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const auth = req.authUser!;
-    const finalMileStages: ShipmentStatus[] = [
-      'Received at destination facility',
-      'Assigned to delivery driver',
-      'Out for delivery',
-      'Delivery attempted',
-      'Delivered',
-    ];
-
-    if (auth.role === 'delivery_driver') {
-      res.json({
-        deliveries: s.shipments.filter((sh) => sh.assignedDriverId === auth.sub),
-        pickups: [],
-      });
-      return;
-    }
-
-    if (auth.role === 'collection_courier') {
-      const assignedPickups = s.pickups.filter((p) => p.assignedCourierId === auth.sub);
-      const assignedShipmentIds = new Set(assignedPickups.map((p) => p.shipmentId).filter(Boolean));
-      res.json({
-        deliveries: s.shipments.filter((sh) => assignedShipmentIds.has(sh.id)),
-        pickups: assignedPickups,
-      });
-      return;
-    }
-
-    const deliveries = s.shipments.filter(
-      (sh) => finalMileStages.includes(sh.status) || Boolean(sh.assignedDriverId)
-    );
-    const pickups = s.pickups.filter((p) => p.status === 'scheduled' || p.status === 'assigned');
-
-    res.json({
-      deliveries,
-      pickups,
-    });
-  }
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const data = await getDriverAssignmentsRepo(req.authUser!.sub, req.authUser!.role);
+    res.json(data);
+  })
 );
 
 // Supabase Storage: Upload shipment PDF/Image & issue signed download URLs (customer-isolated)
-app.post('/api/documents/upload', requireAuth, rateLimit('docs', 20, 60_000), async (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.post('/api/documents/upload', requirePersistenceAvailable, requireAuth, rateLimit('docs', 20, 60_000), asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
   const shipmentId = sanitizeText(req.body?.shipmentId, 64);
-  const shipment = s.shipments.find((sh) => sh.id === shipmentId);
+  const { shipment } = await findShipmentByIdRepo(shipmentId);
   if (!shipment) {
     res.status(404).json({ error: 'Shipment not found.' });
     return;
@@ -1648,7 +1494,7 @@ app.post('/api/documents/upload', requireAuth, rateLimit('docs', 20, 60_000), as
     return;
   }
 
-  store.addAudit({
+  await addAuditLogRepo({
     actorId: auth.sub,
     actorEmail: auth.email,
     actorRole: auth.role,
@@ -1659,9 +1505,9 @@ app.post('/api/documents/upload', requireAuth, rateLimit('docs', 20, 60_000), as
   });
 
   res.status(201).json({ bucket, path: result.path });
-});
+}));
 
-app.post('/api/documents/signed-url', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/documents/signed-url', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
   const bucket =
     req.body?.bucket === 'loadbaze-shipment-images'
@@ -1684,16 +1530,17 @@ app.post('/api/documents/signed-url', requireAuth, async (req: AuthenticatedRequ
     return;
   }
   res.json({ signedUrl: out.signedUrl, expiresInSeconds: 600 });
-});
+}));
 
 app.post(
   '/api/admin/integrations/:id/test',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin']),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const id = sanitizeText(req.params.id, 40).toLowerCase();
     const result = await testServerIntegration(id);
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -1703,17 +1550,16 @@ app.post(
       ip: req.ip || 'unknown',
     });
     res.json(result);
-  }
+  })
 );
 
 // Barcode / QR / Camera Scan endpoint enforcing role-specific permissions, driver/courier scoping, state machine & POD
 app.post(
   '/api/staff/scan',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'collection_courier', 'delivery_driver']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const auth = req.authUser!;
     const rawCode = sanitizeText(req.body?.trackingNumber, 140).toUpperCase();
     if (!rawCode) {
@@ -1745,12 +1591,12 @@ app.post(
       return;
     }
     if (auth.role === 'collection_courier') {
-      const assignedPickup = s.pickups.find(
-        (p) =>
-          p.assignedCourierId === auth.sub &&
-          (p.shipmentId === targetShipment.id || p.trackingNumber === targetShipment.trackingNumber)
+      const assigned = await verifyCourierAssignedToShipmentRepo(
+        auth.sub,
+        targetShipment.id,
+        targetShipment.trackingNumber
       );
-      if (!assignedPickup) {
+      if (!assigned) {
         res.status(403).json({
           error: 'Collection couriers can only scan shipments linked to their assigned pickups.',
         });
@@ -1781,12 +1627,12 @@ app.post(
     const internalNotes = sanitizeText(req.body?.internalNotes, 400) || undefined;
     const failedDeliveryReason = sanitizeText(req.body?.failedDeliveryReason, 160);
     const exceptionMessage = sanitizeText(req.body?.exceptionMessage, 240) || failedDeliveryReason;
-    const actor = s.users.find((u) => u.id === auth.sub);
+    const actor = await getUserByIdRepo(auth.sub);
 
     const assignedDriverId = sanitizeText(req.body?.assignedDriverId, 60);
     let assignedDriverName = sanitizeText(req.body?.assignedDriverName, 100);
     if ((nextStatus === 'Assigned to delivery driver' || nextStatus === 'Courier Assigned') && assignedDriverId) {
-      const driver = s.users.find((u) => u.id === assignedDriverId);
+      const driver = await getUserByIdRepo(assignedDriverId);
       if (driver) assignedDriverName = driver.fullName;
     }
 
@@ -1852,7 +1698,7 @@ app.post(
       return;
     }
 
-    const customer = s.users.find((u) => u.id === outcome.shipment!.customerId);
+    const customer = await getUserByIdRepo(outcome.shipment.customerId);
     await dispatchTransactionalNotification({
       userId: outcome.shipment.customerId,
       email: outcome.shipment.recipientEmail || outcome.shipment.customerEmail,
@@ -1865,7 +1711,7 @@ app.post(
       trackingNumber: outcome.shipment.trackingNumber,
     });
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: auth.sub,
       actorEmail: auth.email,
       actorRole: auth.role,
@@ -1879,16 +1725,15 @@ app.post(
       shipment: outcome.shipment,
       dataSource: outcome.dataSource,
     });
-  }
+  })
 );
 
 app.patch(
   '/api/admin/shipments/:id/status',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'collection_courier', 'delivery_driver']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const auth = req.authUser!;
     const nextStatus = sanitizeText(req.body?.status, 60) as ShipmentStatus;
     const allowed = ROLE_ALLOWED_SCAN_STATUSES[auth.role] || [];
@@ -1897,7 +1742,8 @@ app.patch(
       return;
     }
 
-    const shipmentRef = s.shipments.find((sh) => sh.id === req.params.id);
+    const found = await findShipmentByIdRepo(req.params.id);
+    const shipmentRef = found.shipment;
     if (!shipmentRef) {
       res.status(404).json({ error: 'Shipment not found.' });
       return;
@@ -1908,12 +1754,12 @@ app.patch(
       return;
     }
     if (auth.role === 'collection_courier') {
-      const assignedPickup = s.pickups.find(
-        (p) =>
-          p.assignedCourierId === auth.sub &&
-          (p.shipmentId === shipmentRef.id || p.trackingNumber === shipmentRef.trackingNumber)
+      const assigned = await verifyCourierAssignedToShipmentRepo(
+        auth.sub,
+        shipmentRef.id,
+        shipmentRef.trackingNumber
       );
-      if (!assignedPickup) {
+      if (!assigned) {
         res.status(403).json({ error: 'Collection couriers can only update shipments linked to their assigned pickups.' });
         return;
       }
@@ -1960,7 +1806,7 @@ app.patch(
       }
     }
 
-    const actor = s.users.find((u) => u.id === auth.sub);
+    const actor = await getUserByIdRepo(auth.sub);
 
     const outcome = await appendImmutableScanEvent({
       shipmentId: req.params.id,
@@ -1988,7 +1834,7 @@ app.patch(
       return;
     }
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: auth.sub,
       actorEmail: auth.email,
       actorRole: auth.role,
@@ -1999,43 +1845,37 @@ app.patch(
     });
 
     res.json({ shipment: outcome.shipment, dataSource: outcome.dataSource });
-  }
+  })
 );
 
 // Manual Shipment Tracking Management: Inspect full history + submit atomic tracking updates
 app.get(
   '/api/admin/tracking/:trackingNumber',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'customer_support']),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const trackingNumber = sanitizeText(req.params.trackingNumber, 60).toUpperCase();
     if (!trackingNumber) {
       res.status(400).json({ error: 'Tracking number is required.' });
       return;
     }
-    try {
-      const result = await getStaffShipmentTrackingDetail(trackingNumber);
-      if (!result.shipment) {
-        res.status(404).json({ error: `Shipment not found for tracking number ${trackingNumber}.` });
-        return;
-      }
-      res.json({ shipment: result.shipment, dataSource: result.dataSource });
-    } catch (err: unknown) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to fetch shipment tracking detail.',
-      });
+    const result = await getStaffShipmentTrackingDetail(trackingNumber);
+    if (!result.shipment) {
+      res.status(404).json({ error: `Shipment not found for tracking number ${trackingNumber}.` });
+      return;
     }
-  }
+    res.json({ shipment: result.shipment, dataSource: result.dataSource });
+  })
 );
 
 app.post(
   '/api/admin/tracking/update',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   rateLimit('manual_tracking_update', 40, 60_000),
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const auth = req.authUser!;
     const trackingNumber = sanitizeText(req.body?.trackingNumber, 60).toUpperCase();
     const status = sanitizeText(req.body?.status, 60) as ShipmentStatus;
@@ -2091,8 +1931,7 @@ app.post(
       resolvedEstimatedDelivery = parsed.toISOString();
     }
 
-    const s = store.getState();
-    const actor = s.users.find((u) => u.id === auth.sub);
+    const actor = await getUserByIdRepo(auth.sub);
     const handlerName = actor?.fullName || auth.email;
 
     const outcome = await recordManualTrackingUpdate({
@@ -2116,7 +1955,7 @@ app.post(
     }
 
     if (publicVisible) {
-      const customer = s.users.find((u) => u.id === outcome.shipment!.customerId);
+      const customer = await getUserByIdRepo(outcome.shipment.customerId);
       await dispatchTransactionalNotification({
         userId: outcome.shipment.customerId,
         email: outcome.shipment.recipientEmail || outcome.shipment.customerEmail,
@@ -2128,7 +1967,7 @@ app.post(
       });
     }
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: auth.sub,
       actorEmail: auth.email,
       actorRole: auth.role,
@@ -2143,24 +1982,26 @@ app.post(
       event: outcome.event,
       dataSource: outcome.dataSource,
     });
-  }
+  })
 );
 
 // Assign delivery driver (RBAC restricted to dispatch/ops/warehouse)
 app.patch(
   '/api/admin/shipments/:id/assign',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const shipment = s.shipments.find((sh) => sh.id === req.params.id);
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const found = await findShipmentByIdRepo(req.params.id);
+    const shipment = found.shipment;
     if (!shipment) {
       res.status(404).json({ error: 'Shipment not found.' });
       return;
     }
 
     const driverId = sanitizeText(req.body?.driverId, 64);
-    const driverUser = driverId ? s.users.find((u) => u.id === driverId && u.role === 'delivery_driver') : undefined;
+    const driverCandidate = driverId ? await getUserByIdRepo(driverId) : null;
+    const driverUser = driverCandidate && driverCandidate.role === 'delivery_driver' ? driverCandidate : undefined;
     const driverName = driverUser?.fullName || sanitizeText(req.body?.driverName, 100);
     if (!driverName) {
       res.status(400).json({ error: 'Select a valid delivery driver or enter driver name.' });
@@ -2168,7 +2009,7 @@ app.patch(
     }
 
     const facilityCode = sanitizeText(req.body?.facilityCode, 20).toUpperCase() || shipment.destinationFacilityCode;
-    const actor = s.users.find((u) => u.id === req.authUser!.sub);
+    const actor = await getUserByIdRepo(req.authUser!.sub);
     const outcome = await appendImmutableScanEvent({
       shipmentId: shipment.id,
       trackingNumber: shipment.trackingNumber,
@@ -2188,7 +2029,7 @@ app.patch(
       return;
     }
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2199,15 +2040,16 @@ app.patch(
     });
 
     res.json({ shipment: outcome.shipment });
-  }
+  })
 );
 
 // Driver opt-in GPS check-in & privacy controls
 app.post(
   '/api/driver/gps-checkin',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['delivery_driver', 'collection_courier', 'operations_admin', 'super_admin']),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const trackingNumber = sanitizeText(req.body?.trackingNumber, 40).toUpperCase();
     const lat = Number(req.body?.lat);
     const lng = Number(req.body?.lng);
@@ -2219,7 +2061,7 @@ app.post(
       return;
     }
 
-    const actor = store.getState().users.find((u) => u.id === req.authUser!.sub);
+    const actor = await getUserByIdRepo(req.authUser!.sub);
     const result = await updateDriverGpsLocation({
       trackingNumber,
       driverId: req.authUser!.sub,
@@ -2236,7 +2078,7 @@ app.post(
       return;
     }
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2247,15 +2089,15 @@ app.post(
     });
 
     res.json({ ok: true, driverGps: result.shipment.driverGps });
-  }
+  })
 );
 
 app.delete(
   '/api/driver/gps-checkin/:trackingNumber',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['delivery_driver', 'collection_courier', 'operations_admin', 'super_admin']),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const trackingNumber = sanitizeText(req.params.trackingNumber, 40).toUpperCase();
     const out = await clearDriverGpsLocation({
       trackingNumber,
@@ -2266,7 +2108,7 @@ app.delete(
       res.status(out.error?.includes('assigned driver') ? 403 : 404).json({ error: out.error || 'Shipment not found.' });
       return;
     }
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2276,16 +2118,16 @@ app.delete(
       ip: req.ip || 'unknown',
     });
     res.json({ ok: true });
-  }
+  })
 );
 
 // Facility Management CRUD, Parcel Intake/Sorting/Dispatch/Transfers & Staff Facility Assignment
 app.post(
   '/api/admin/facilities',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const code = sanitizeText(req.body?.code, 20).toUpperCase();
     const name = sanitizeText(req.body?.name, 120);
     const type = sanitizeText(req.body?.type, 60) as FacilityType;
@@ -2307,13 +2149,9 @@ app.post(
       res.status(400).json({ error: 'Valid facility code, name, type, city, and country are required.' });
       return;
     }
-    if (s.facilities.some((f) => f.code === code)) {
-      res.status(409).json({ error: `Facility code ${code} already exists.` });
-      return;
-    }
 
-    const facility = {
-      id: `fac_${crypto.randomUUID().slice(0, 8)}`,
+    const outcome = await createFacilityRepo({
+      id: crypto.randomUUID(),
       code,
       name,
       type,
@@ -2322,10 +2160,13 @@ app.post(
       address: address || `${city} Logistics Park`,
       operatingHours,
       active: true,
-    };
-    s.facilities.push(facility);
-    await syncFacilityToSupabase(facility);
-    store.addAudit({
+    });
+    if (!outcome.ok || !outcome.facility) {
+      res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to create facility.' });
+      return;
+    }
+
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2334,34 +2175,34 @@ app.post(
       details: `${name} (${type})`,
       ip: req.ip || 'unknown',
     });
-    res.status(201).json({ facility });
-  }
+    res.status(201).json({ facility: outcome.facility });
+  })
 );
 
 app.patch(
   '/api/admin/facilities/:id',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const fac = s.facilities.find((f) => f.id === req.params.id);
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const fac = await updateFacilityRepo(req.params.id, {
+      active: typeof req.body?.active === 'boolean' ? req.body.active : undefined,
+      operatingHours: req.body?.operatingHours ? sanitizeText(req.body.operatingHours, 60) : undefined,
+    });
     if (!fac) {
       res.status(404).json({ error: 'Facility not found.' });
       return;
     }
-    if (typeof req.body?.active === 'boolean') fac.active = req.body.active;
-    if (req.body?.operatingHours) fac.operatingHours = sanitizeText(req.body.operatingHours, 60);
-    store.save();
     res.json({ facility: fac });
-  }
+  })
 );
 
 app.post(
   '/api/admin/facilities/transfer',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const trackingNumber = sanitizeText(req.body?.trackingNumber, 80).toUpperCase();
     const actionType = sanitizeText(req.body?.actionType, 40) as FacilityTransferRecord['actionType'];
     const fromFacilityCode = sanitizeText(req.body?.fromFacilityCode, 20).toUpperCase() || undefined;
@@ -2379,7 +2220,7 @@ app.post(
       return;
     }
 
-    const actor = s.users.find((u) => u.id === req.authUser!.sub);
+    const actor = await getUserByIdRepo(req.authUser!.sub);
     const out = await recordFacilityTransfer({
       trackingNumber,
       actionType,
@@ -2396,7 +2237,7 @@ app.post(
       return;
     }
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2407,109 +2248,93 @@ app.post(
     });
 
     res.status(201).json({ transfer: out.transfer, shipment: out.shipment });
-  }
+  })
 );
 
 app.patch(
   '/api/admin/staff/:id/facility',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const staffUser = s.users.find((u) => u.id === req.params.id && isStaffRole(u.role));
-    if (!staffUser) {
-      res.status(404).json({ error: 'Staff member not found.' });
-      return;
-    }
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const facilityCode = sanitizeText(req.body?.facilityCode, 20).toUpperCase();
-    if (facilityCode && !s.facilities.some((f) => f.code === facilityCode)) {
-      res.status(400).json({ error: `Facility code ${facilityCode} not found.` });
+    const outcome = await assignStaffFacilityRepo(req.params.id, facilityCode);
+    if (!outcome.ok || !outcome.user) {
+      res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to assign staff facility.' });
       return;
     }
-    staffUser.assignedFacilityCode = facilityCode || undefined;
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
       action: 'STAFF_FACILITY_ASSIGNED',
-      target: staffUser.email,
+      target: outcome.user.email,
       details: `Assigned to facility ${facilityCode || 'Unassigned'}`,
       ip: req.ip || 'unknown',
     });
-    res.json({ user: store.toPublicUser(staffUser) });
-  }
+    res.json({ user: outcome.user });
+  })
 );
 
 app.patch(
   '/api/admin/pickups/:id',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'collection_courier']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const pickup = s.pickups.find((p) => p.id === req.params.id);
-    if (!pickup) {
-      res.status(404).json({ error: 'Pickup request not found.' });
-      return;
-    }
-    if (req.authUser!.role === 'collection_courier' && pickup.assignedCourierId !== req.authUser!.sub) {
-      res.status(403).json({ error: 'Collection couriers can only update pickups assigned to them.' });
-      return;
-    }
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const status = sanitizeText(req.body?.status, 30);
     if (status && !['scheduled', 'assigned', 'collected', 'completed', 'cancelled'].includes(status)) {
       res.status(400).json({ error: 'Invalid pickup status.' });
       return;
     }
-    if (status) {
-      pickup.status = status as typeof pickup.status;
+    const outcome = await updatePickupRepo({
+      pickupId: req.params.id,
+      actorId: req.authUser!.sub,
+      actorRole: req.authUser!.role,
+      status: status ? (status as 'scheduled' | 'assigned' | 'collected' | 'completed' | 'cancelled') : undefined,
+      assignedCourierId:
+        req.body?.assignedCourierId !== undefined
+          ? sanitizeText(req.body.assignedCourierId, 64)
+          : undefined,
+      assignedCourierName: req.body?.assignedCourierName
+        ? sanitizeText(req.body.assignedCourierName, 80)
+        : undefined,
+    });
+    if (!outcome.ok || !outcome.pickup) {
+      res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to update pickup.' });
+      return;
     }
-    if (req.body?.assignedCourierId !== undefined && req.authUser!.role !== 'collection_courier') {
-      const courierId = sanitizeText(req.body.assignedCourierId, 64);
-      const courier = s.users.find((u) => u.id === courierId && u.role === 'collection_courier');
-      if (courier) {
-        pickup.assignedCourierId = courier.id;
-        pickup.assignedCourierName = courier.fullName;
-        if (pickup.status === 'scheduled') pickup.status = 'assigned';
-      } else if (!courierId) {
-        pickup.assignedCourierId = undefined;
-        pickup.assignedCourierName = undefined;
-      }
-    } else if (req.body?.assignedCourierName) {
-      pickup.assignedCourierName = sanitizeText(req.body.assignedCourierName, 80);
-    }
-    await syncPickupToSupabase(pickup);
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
       action: 'PICKUP_UPDATED',
-      target: pickup.pickupCode,
-      details: `Pickup status ${pickup.status}${pickup.assignedCourierName ? ` · Courier ${pickup.assignedCourierName}` : ''}`,
+      target: outcome.pickup.pickupCode,
+      details: `Pickup status ${outcome.pickup.status}${outcome.pickup.assignedCourierName ? ` · Courier ${outcome.pickup.assignedCourierName}` : ''}`,
       ip: req.ip || 'unknown',
     });
-    res.json({ pickup });
-  }
+    res.json({ pickup: outcome.pickup });
+  })
 );
 
 // Linehaul Cargo Manifests (Air Cargo / Ocean Freight / Road Linehaul)
 app.get(
   '/api/admin/manifests',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(PORTAL_ADMIN_ROLES),
-  (_req, res) => {
-    res.json({ manifests: store.getState().cargoManifests });
-  }
+  asyncHandler(async (_req, res) => {
+    const manifests = await listCargoManifestsRepo();
+    res.json({ manifests });
+  })
 );
 
 app.post(
   '/api/admin/manifests',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const transportMode = (['air_cargo', 'ocean_freight', 'road_linehaul'].includes(String(req.body?.transportMode))
       ? String(req.body.transportMode)
       : 'air_cargo') as CargoManifestRecord['transportMode'];
@@ -2527,8 +2352,8 @@ app.post(
     }
 
     const nowIso = new Date().toISOString();
-    const actor = s.users.find((u) => u.id === req.authUser!.sub);
-    const manifest: CargoManifestRecord = {
+    const actor = await getUserByIdRepo(req.authUser!.sub);
+    const manifest = await createManifestRepo({
       id: crypto.randomUUID(),
       manifestCode: `MNF-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       transportMode,
@@ -2545,11 +2370,9 @@ app.post(
       notes: sanitizeText(req.body?.notes, 300) || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
-    };
+    });
 
-    s.cargoManifests.unshift(manifest);
-    await syncManifestToSupabase(manifest);
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2559,72 +2382,75 @@ app.post(
       ip: req.ip || 'unknown',
     });
     res.status(201).json({ manifest });
-  }
+  })
 );
 
 app.patch(
   '/api/admin/manifests/:id',
-  requireAuth,
   requirePersistenceAvailable,
+  requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
-  async (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const manifest = s.cargoManifests.find((m) => m.id === req.params.id);
-    if (!manifest) {
-      res.status(404).json({ error: 'Cargo manifest not found.' });
-      return;
-    }
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const status = sanitizeText(req.body?.status, 20);
     if (!['staged', 'departed', 'arrived', 'cleared'].includes(status)) {
       res.status(400).json({ error: 'Invalid manifest status.' });
       return;
     }
-    manifest.status = status as CargoManifestRecord['status'];
-    manifest.updatedAt = new Date().toISOString();
-    await syncManifestToSupabase(manifest);
-    store.save();
+    const manifest = await updateManifestStatusRepo(
+      req.params.id,
+      status as CargoManifestRecord['status']
+    );
+    if (!manifest) {
+      res.status(404).json({ error: 'Cargo manifest not found.' });
+      return;
+    }
     res.json({ manifest });
-  }
+  })
 );
 
 app.patch(
   '/api/admin/tickets/:id',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'customer_support']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const ticket = s.tickets.find((t) => t.id === req.params.id);
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const status = sanitizeText(req.body?.status, 30);
+    if (!['open', 'in_review', 'resolved'].includes(status)) {
+      res.status(400).json({ error: 'Invalid ticket status.' });
+      return;
+    }
+    const ticket = await updateTicketStatusRepo(
+      req.params.id,
+      status as 'open' | 'in_review' | 'resolved'
+    );
     if (!ticket) {
       res.status(404).json({ error: 'Ticket not found.' });
       return;
     }
-    const status = sanitizeText(req.body?.status, 30);
-    if (['open', 'in_review', 'resolved'].includes(status)) {
-      ticket.status = status as typeof ticket.status;
-    }
-    store.save();
     res.json({ ticket });
-  }
+  })
 );
 
 app.put(
   '/api/admin/rates/:id',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'finance_officer']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const rate = s.rateConfigs.find((r) => r.id === req.params.id);
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const patch: Parameters<typeof updateRateRepo>[1] = {};
+    if (req.body?.baseFeeUsd !== undefined) patch.baseFeeUsd = sanitizePositiveNumber(req.body.baseFeeUsd, 1, 50_000);
+    if (req.body?.perKgUsd !== undefined) patch.perKgUsd = sanitizePositiveNumber(req.body.perKgUsd, 1, 5000);
+    if (req.body?.fuelSurchargePct !== undefined) patch.fuelSurchargePct = sanitizePositiveNumber(req.body.fuelSurchargePct, 0, 100);
+    if (req.body?.customsBrokerageUsd !== undefined) patch.customsBrokerageUsd = sanitizePositiveNumber(req.body.customsBrokerageUsd, 0, 5000);
+    if (typeof req.body?.active === 'boolean') patch.active = req.body.active;
+
+    const rate = await updateRateRepo(req.params.id, patch);
     if (!rate) {
       res.status(404).json({ error: 'Service rate not found.' });
       return;
     }
-    if (req.body?.baseFeeUsd !== undefined) rate.baseFeeUsd = sanitizePositiveNumber(req.body.baseFeeUsd, rate.baseFeeUsd, 50_000);
-    if (req.body?.perKgUsd !== undefined) rate.perKgUsd = sanitizePositiveNumber(req.body.perKgUsd, rate.perKgUsd, 5000);
-    if (req.body?.fuelSurchargePct !== undefined) rate.fuelSurchargePct = sanitizePositiveNumber(req.body.fuelSurchargePct, rate.fuelSurchargePct, 100);
-    if (req.body?.customsBrokerageUsd !== undefined) rate.customsBrokerageUsd = sanitizePositiveNumber(req.body.customsBrokerageUsd, rate.customsBrokerageUsd, 5000);
-    if (typeof req.body?.active === 'boolean') rate.active = req.body.active;
 
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2634,76 +2460,79 @@ app.put(
       ip: req.ip || 'unknown',
     });
     res.json({ rate });
-  }
+  })
 );
 
 app.put(
   '/api/admin/zones/:id',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'finance_officer']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const zone = s.zoneConfigs.find((z) => z.id === req.params.id);
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const patch: Parameters<typeof updateZoneRepo>[1] = {};
+    if (req.body?.multiplier !== undefined) patch.multiplier = Math.max(0.4, sanitizePositiveNumber(req.body.multiplier, 1, 10));
+    if (typeof req.body?.active === 'boolean') patch.active = req.body.active;
+
+    const zone = await updateZoneRepo(req.params.id, patch);
     if (!zone) {
       res.status(404).json({ error: 'Zone not found.' });
       return;
     }
-    if (req.body?.multiplier !== undefined) zone.multiplier = Math.max(0.4, sanitizePositiveNumber(req.body.multiplier, zone.multiplier, 10));
-    if (typeof req.body?.active === 'boolean') zone.active = req.body.active;
-    store.save();
     res.json({ zone });
-  }
+  })
 );
 
 app.put(
   '/api/admin/compliance',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const patch: Parameters<typeof updateComplianceRuleRepo>[0] = {};
     if (Array.isArray(req.body?.restrictedCountries)) {
-      s.complianceRule.restrictedCountries = req.body.restrictedCountries
+      patch.restrictedCountries = req.body.restrictedCountries
         .map((c: unknown) => sanitizeText(c, 4).toUpperCase())
         .filter(Boolean);
     }
     if (Array.isArray(req.body?.prohibitedKeywords)) {
-      s.complianceRule.prohibitedKeywords = req.body.prohibitedKeywords
+      patch.prohibitedKeywords = req.body.prohibitedKeywords
         .map((k: unknown) => sanitizeText(k, 40).toLowerCase())
         .filter(Boolean);
     }
     if (req.body?.highValueThresholdUsd !== undefined) {
-      s.complianceRule.highValueThresholdUsd = sanitizePositiveNumber(req.body.highValueThresholdUsd, 2500, 1_000_000);
+      patch.highValueThresholdUsd = sanitizePositiveNumber(req.body.highValueThresholdUsd, 2500, 1_000_000);
     }
-    s.complianceRule.updatedAt = new Date().toISOString();
-    store.addAudit({
+    const complianceRule = await updateComplianceRuleRepo(patch);
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
       action: 'COMPLIANCE_UPDATED',
       target: 'Global Compliance Policy',
-      details: `Restricted: ${s.complianceRule.restrictedCountries.join(', ') || 'None'}`,
+      details: `Restricted: ${complianceRule.restrictedCountries.join(', ') || 'None'}`,
       ip: req.ip || 'unknown',
     });
-    res.json({ complianceRule: s.complianceRule });
-  }
+    res.json({ complianceRule });
+  })
 );
 
 app.get(
   '/api/admin/customers',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'finance_officer', 'customer_support']),
-  (_req, res) => {
-    const users = store.getState().users.map((u) => store.toPublicUser(u));
+  asyncHandler(async (_req, res) => {
+    const users = await listAllUsersRepo();
     res.json({ users });
-  }
+  })
 );
 
 app.post(
   '/api/admin/users',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const email = sanitizeText(req.body?.email, 160).toLowerCase();
     const fullName = sanitizeText(req.body?.fullName, 100);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -2714,27 +2543,20 @@ app.post(
       res.status(400).json({ error: 'Valid email, full name, and password (8+ chars) are required.' });
       return;
     }
-    if (s.users.some((u) => u.email === email)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
+
+    const outcome = await createStaffUserRepo({
+      email,
+      fullName,
+      password,
+      role,
+      assignedFacilityCode,
+    });
+    if (!outcome.ok || !outcome.user) {
+      res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to create user account.' });
       return;
     }
 
-    const staffUser: StoredUser = {
-      id: crypto.randomUUID(),
-      email,
-      passwordHash: hashPassword(password),
-      fullName,
-      role,
-      accountType: 'business',
-      companyName: `${SERVER_BRAND.companyName} Courier Operations`,
-      assignedFacilityCode,
-      negotiatedDiscountPct: 0,
-      emailVerified: true,
-      notificationPrefs: { email: true, sms: false, inApp: true },
-      createdAt: new Date().toISOString(),
-    };
-    s.users.push(staffUser);
-    store.addAudit({
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
@@ -2743,58 +2565,74 @@ app.post(
       details: `Role=${role}, Facility=${assignedFacilityCode || 'All'}`,
       ip: req.ip || 'unknown',
     });
-    res.status(201).json({ user: store.toPublicUser(staffUser) });
-  }
+    res.status(201).json({ user: outcome.user });
+  })
 );
 
 app.patch(
   '/api/admin/users/:id/role',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin']),
-  (req: AuthenticatedRequest, res) => {
-    const s = store.getState();
-    const target = s.users.find((u) => u.id === req.params.id);
-    if (!target) {
-      res.status(404).json({ error: 'User not found.' });
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const outcome = await updateUserRoleRepo({
+      targetUserId: req.params.id,
+      role: req.body?.role ? store.getSafeRole(String(req.body.role)) : undefined,
+      assignedFacilityCode:
+        req.body?.assignedFacilityCode !== undefined
+          ? sanitizeText(req.body.assignedFacilityCode, 20).toUpperCase() || null
+          : undefined,
+      negotiatedDiscountPct:
+        req.body?.negotiatedDiscountPct !== undefined
+          ? Math.min(35, sanitizePositiveNumber(req.body.negotiatedDiscountPct, 0, 35))
+          : undefined,
+      active: typeof req.body?.active === 'boolean' ? req.body.active : undefined,
+    });
+    if (!outcome.ok || !outcome.user) {
+      res.status(outcome.statusCode).json({ error: outcome.error || 'Unable to update user role.' });
       return;
     }
-    if (req.body?.role) {
-      target.role = store.getSafeRole(String(req.body.role));
-    }
-    if (req.body?.assignedFacilityCode !== undefined) {
-      target.assignedFacilityCode = sanitizeText(req.body.assignedFacilityCode, 20).toUpperCase() || undefined;
-    }
-    if (req.body?.negotiatedDiscountPct !== undefined) {
-      target.negotiatedDiscountPct = Math.min(35, sanitizePositiveNumber(req.body.negotiatedDiscountPct, 0, 35));
-    }
-    store.addAudit({
+
+    await addAuditLogRepo({
       actorId: req.authUser!.sub,
       actorEmail: req.authUser!.email,
       actorRole: req.authUser!.role,
       action: 'USER_ROLE_UPDATED',
-      target: target.email,
-      details: `Role=${target.role}, Discount=${target.negotiatedDiscountPct}%`,
+      target: outcome.user.email,
+      details: `Role=${outcome.user.role}, Discount=${outcome.user.negotiatedDiscountPct ?? 0}%`,
       ip: req.ip || 'unknown',
     });
-    res.json({ user: store.toPublicUser(target) });
-  }
+    res.json({ user: outcome.user });
+  })
 );
 
 app.get(
   '/api/admin/audit-logs',
+  requirePersistenceAvailable,
   requireAuth,
   requireRoles(['super_admin', 'operations_admin', 'finance_officer']),
-  (_req, res) => {
-    res.json({ auditLogs: store.getState().auditLogs.slice(0, 120) });
-  }
+  asyncHandler(async (_req, res) => {
+    const auditLogs = await listAuditLogsRepo();
+    res.json({ auditLogs });
+  })
 );
 
 // ============================================================================
-// VITE DEV MIDDLEWARE / PRODUCTION STATIC HOSTING
+// EXPRESS ERROR HANDLER & VITE / PRODUCTION STATIC HOSTING
 // ============================================================================
 
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Unhandled API error:', err);
+  if (res.headersSent) return;
+  res.status(500).json({
+    error: err instanceof Error ? err.message : 'Internal server error.',
+  });
+});
+
 export async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1') {
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2813,9 +2651,11 @@ export async function startServer() {
   });
 }
 
-if (process.env.SKIP_SERVER_LISTEN !== 'true') {
+if (process.env.SKIP_SERVER_LISTEN !== 'true' && process.env.VERCEL !== '1') {
   startServer().catch((err) => {
     console.error('Server startup failed:', err);
     process.exit(1);
   });
 }
+
+export default app;

@@ -248,9 +248,11 @@ export async function findShipmentByTrackingOrPayload(rawCode: string): Promise<
       };
     }
 
-    const local = store.getState().shipments.find((s) => s.trackingNumber.toUpperCase() === lookupTracking);
-    if (local && local.isDemoShipment && process.env.NODE_ENV !== 'production') {
-      return { shipment: { ...local, dataSource: 'local_demo_store' }, dataSource: 'local_demo_store' };
+    if (process.env.NODE_ENV !== 'production') {
+      const local = store.getState().shipments.find((s) => s.trackingNumber.toUpperCase() === lookupTracking);
+      if (local && local.isDemoShipment) {
+        return { shipment: { ...local, dataSource: 'local_demo_store' }, dataSource: 'local_demo_store' };
+      }
     }
     return { shipment: null, dataSource: 'supabase_postgresql' };
   }
@@ -258,6 +260,47 @@ export async function findShipmentByTrackingOrPayload(rawCode: string): Promise<
   const local = store.getState().shipments.find(
     (s) => s.trackingNumber.toUpperCase() === lookupTracking || s.barcodePayload.toUpperCase() === clean
   );
+  return {
+    shipment: local ? { ...local, dataSource: 'local_demo_store' } : null,
+    dataSource: 'local_demo_store',
+  };
+}
+
+export async function findShipmentByIdRepo(shipmentId: string): Promise<{
+  shipment: ShipmentRecord | null;
+  dataSource: TrackingDataSource;
+}> {
+  const client = getSupabaseAdminClient();
+  if (client) {
+    if (!UUID_REGEX.test(shipmentId)) {
+      return { shipment: null, dataSource: 'supabase_postgresql' };
+    }
+    const { data: row, error } = await client
+      .from('shipments')
+      .select('*')
+      .eq('id', shipmentId)
+      .maybeSingle();
+    if (error) {
+      throw new Error(`Supabase shipment lookup failed: ${error.message}`);
+    }
+    if (!row) {
+      return { shipment: null, dataSource: 'supabase_postgresql' };
+    }
+    const { data: evRows, error: evErr } = await client
+      .from('tracking_events')
+      .select('*')
+      .eq('shipment_id', row.id)
+      .order('occurred_at', { ascending: true });
+    if (evErr) {
+      throw new Error(`Supabase tracking events query failed: ${evErr.message}`);
+    }
+    return {
+      shipment: mapSupabaseShipmentRow(row, evRows || []),
+      dataSource: 'supabase_postgresql',
+    };
+  }
+
+  const local = store.getState().shipments.find((s) => s.id === shipmentId);
   return {
     shipment: local ? { ...local, dataSource: 'local_demo_store' } : null,
     dataSource: 'local_demo_store',
@@ -286,7 +329,6 @@ export async function listShipmentsForActor(params: {
   isStaff: boolean;
   search?: string;
 }): Promise<{ shipments: ShipmentRecord[]; dataSource: TrackingDataSource }> {
-  const s = store.getState();
   const client = getSupabaseAdminClient();
   let combined: ShipmentRecord[] = [];
   let dataSource: TrackingDataSource = 'local_demo_store';
@@ -333,28 +375,22 @@ export async function listShipmentsForActor(params: {
     }
 
     if (params.role === 'collection_courier') {
+      const { data: courierPickups } = await client
+        .from('pickups')
+        .select('shipment_id, tracking_number')
+        .eq('assigned_courier_id', params.userId);
       const myPickupIds = new Set(
-        s.pickups.filter((p) => p.assignedCourierId === params.userId && p.shipmentId).map((p) => p.shipmentId!)
+        (courierPickups || []).map((p) => String(p.shipment_id || '')).filter(Boolean)
       );
-      combined = combined.filter((sh) => myPickupIds.has(sh.id));
-    }
-
-    if (process.env.NODE_ENV !== 'production') {
-      const seenTracking = new Set(combined.map((sh) => sh.trackingNumber.toUpperCase()));
-      for (const localSh of s.shipments) {
-        if (seenTracking.has(localSh.trackingNumber.toUpperCase())) continue;
-        if (!params.isStaff && localSh.customerId !== params.userId) continue;
-        if (params.role === 'delivery_driver' && localSh.assignedDriverId !== params.userId) continue;
-        if (params.role === 'collection_courier') {
-          const myPickupIds = new Set(
-            s.pickups.filter((p) => p.assignedCourierId === params.userId && p.shipmentId).map((p) => p.shipmentId!)
-          );
-          if (!myPickupIds.has(localSh.id)) continue;
-        }
-        combined.push({ ...localSh, dataSource: 'local_demo_store' });
-      }
+      const myTrackingNums = new Set(
+        (courierPickups || []).map((p) => String(p.tracking_number || '').toUpperCase()).filter(Boolean)
+      );
+      combined = combined.filter(
+        (sh) => myPickupIds.has(sh.id) || myTrackingNums.has(sh.trackingNumber.toUpperCase())
+      );
     }
   } else {
+    const s = store.getState();
     if (!params.isStaff) {
       combined = s.shipments.filter((sh) => sh.customerId === params.userId);
     } else if (params.role === 'delivery_driver') {
@@ -553,17 +589,31 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
       if (params.assignedDriverName) {
         updates.assigned_driver_name = params.assignedDriverName;
       }
+      updates.updated_at = nowIso;
       const { error: updErr } = await client.from('shipments').update(updates).eq('id', sbRow.id);
       if (updErr) {
         return { dataSource: 'supabase_postgresql', statusCode: 500, error: updErr.message };
       }
 
+      if (params.status === 'Collected by NineCargo' || params.status === 'Pickup Completed') {
+        await client
+          .from('pickups')
+          .update({ status: 'collected', assigned_courier_name: params.handlerName })
+          .eq('shipment_id', sbRow.id);
+      }
+
       const refreshed = await findShipmentByTrackingOrPayload(String(sbRow.tracking_number));
       return { shipment: refreshed.shipment || undefined, dataSource: 'supabase_postgresql' };
     }
+
+    return {
+      error: `Shipment not found for reference: ${params.trackingNumber}`,
+      statusCode: 404,
+      dataSource: 'supabase_postgresql',
+    };
   }
 
-  // Local Store
+  // Local Store (only when Supabase is not configured)
   const s = store.getState();
   const cleanCode = params.trackingNumber.trim().toUpperCase();
   let lookup = cleanCode;
@@ -810,16 +860,6 @@ export async function recordManualTrackingUpdate(params: ManualTrackingUpdatePar
 
       const refreshed = await getStaffShipmentTrackingDetail(cleanTracking);
       const updatedShipment = refreshed.shipment;
-      if (updatedShipment) {
-        // Keep in-memory store cache aligned if record also exists there
-        const s = store.getState();
-        const localIdx = s.shipments.findIndex((sh) => sh.trackingNumber.toUpperCase() === cleanTracking);
-        if (localIdx >= 0) {
-          s.shipments[localIdx] = updatedShipment;
-          store.save();
-        }
-      }
-
       const rpcPayload = (rpcResult || {}) as Record<string, unknown>;
       const matchedEvent =
         updatedShipment?.events.find((ev) => ev.id === String(rpcPayload.event_id || '')) ||
@@ -913,7 +953,6 @@ export async function recordFacilityTransfer(params: {
   transfer?: FacilityTransferRecord;
   shipment?: ShipmentRecord;
 }> {
-  const s = store.getState();
   const { facilities } = await listFacilitiesFromRepo();
   const targetFac = facilities.find((f) => f.code === params.toFacilityCode.toUpperCase());
   if (!targetFac) {
@@ -921,13 +960,7 @@ export async function recordFacilityTransfer(params: {
   }
 
   const cleanCode = params.trackingNumber.trim().toUpperCase();
-  let lookup = cleanCode;
-  if (cleanCode.startsWith('LBZ|')) {
-    const parts = cleanCode.split('|');
-    if (parts.length >= 3) lookup = `LBZ-${parts[1]}-${parts[2]}`;
-  }
-
-  const shipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === lookup);
+  const { shipment } = await findShipmentByTrackingOrPayload(cleanCode);
   if (!shipment) {
     return { ok: false, error: `Shipment not found for reference: ${params.trackingNumber}` };
   }
@@ -983,8 +1016,9 @@ export async function recordFacilityTransfer(params: {
     return { ok: false, error: outcome.error || 'Failed to log facility transfer.' };
   }
 
+  const transferId = crypto.randomUUID();
   const transfer: FacilityTransferRecord = {
-    id: `tr_${crypto.randomUUID().slice(0, 8)}`,
+    id: transferId,
     shipmentId: shipment.id,
     trackingNumber: shipment.trackingNumber,
     actionType: params.actionType,
@@ -996,13 +1030,10 @@ export async function recordFacilityTransfer(params: {
     timestamp: nowIso,
   };
 
-  s.facilityTransfers.unshift(transfer);
-  if (s.facilityTransfers.length > 500) s.facilityTransfers.length = 500;
-  store.save();
-
   const client = getSupabaseAdminClient();
-  if (client && UUID_REGEX.test(shipment.id)) {
+  if (client) {
     const { error } = await client.from('facility_transfers').insert({
+      id: transferId,
       shipment_id: shipment.id,
       tracking_number: shipment.trackingNumber,
       action_type: params.actionType,
@@ -1016,7 +1047,13 @@ export async function recordFacilityTransfer(params: {
     if (error) {
       throw new Error(`Supabase facility_transfers insert failed: ${error.message}`);
     }
+    return { ok: true, transfer, shipment: outcome.shipment };
   }
+
+  const s = store.getState();
+  s.facilityTransfers.unshift(transfer);
+  if (s.facilityTransfers.length > 500) s.facilityTransfers.length = 500;
+  store.save();
 
   return { ok: true, transfer, shipment: outcome.shipment };
 }
@@ -1034,8 +1071,8 @@ export async function updateDriverGpsLocation(params: {
   if (!params.consentGranted) {
     return { ok: false, error: 'Explicit driver GPS sharing consent is required.' };
   }
-  const s = store.getState();
-  const shipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === params.trackingNumber.toUpperCase());
+
+  const { shipment } = await findShipmentByTrackingOrPayload(params.trackingNumber);
   if (!shipment) {
     return { ok: false, error: 'Shipment not found.' };
   }
@@ -1056,22 +1093,29 @@ export async function updateDriverGpsLocation(params: {
     consentGranted: true,
   };
 
-  shipment.driverGps = snapshot;
-  shipment.updatedAt = snapshot.recordedAt;
-  store.save();
-
   const client = getSupabaseAdminClient();
-  if (client && UUID_REGEX.test(shipment.id)) {
+  if (client) {
     const { error } = await client
       .from('shipments')
-      .update({ driver_gps: snapshot })
+      .update({ driver_gps: snapshot, updated_at: snapshot.recordedAt })
       .eq('tracking_number', shipment.trackingNumber);
     if (error) {
       throw new Error(`Supabase GPS update failed: ${error.message}`);
     }
+    shipment.driverGps = snapshot;
+    shipment.updatedAt = snapshot.recordedAt;
+    return { ok: true, shipment };
   }
 
-  return { ok: true, shipment };
+  const s = store.getState();
+  const localShipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === shipment.trackingNumber.toUpperCase());
+  if (localShipment) {
+    localShipment.driverGps = snapshot;
+    localShipment.updatedAt = snapshot.recordedAt;
+    store.save();
+    return { ok: true, shipment: localShipment };
+  }
+  return { ok: false, error: 'Shipment not found.' };
 }
 
 export async function clearDriverGpsLocation(params: {
@@ -1079,25 +1123,29 @@ export async function clearDriverGpsLocation(params: {
   actorId: string;
   actorRole: UserRole;
 }): Promise<{ ok: boolean; error?: string }> {
-  const s = store.getState();
-  const shipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === params.trackingNumber.toUpperCase());
+  const { shipment } = await findShipmentByTrackingOrPayload(params.trackingNumber);
   if (!shipment) return { ok: false, error: 'Shipment not found.' };
   if (params.actorRole === 'delivery_driver' && shipment.assignedDriverId !== params.actorId) {
     return { ok: false, error: 'Only the assigned driver or dispatch supervisor can clear GPS telemetry.' };
   }
-  shipment.driverGps = undefined;
-  store.save();
 
   const client = getSupabaseAdminClient();
-  if (client && UUID_REGEX.test(shipment.id)) {
+  if (client) {
     const { error } = await client
       .from('shipments')
-      .update({ driver_gps: null })
+      .update({ driver_gps: null, updated_at: new Date().toISOString() })
       .eq('tracking_number', shipment.trackingNumber);
     if (error) {
       throw new Error(`Supabase GPS clear failed: ${error.message}`);
     }
+    return { ok: true };
   }
+
+  const s = store.getState();
+  const localShipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === shipment.trackingNumber.toUpperCase());
+  if (!localShipment) return { ok: false, error: 'Shipment not found.' };
+  localShipment.driverGps = undefined;
+  store.save();
   return { ok: true };
 }
 
