@@ -1338,6 +1338,26 @@ export function CustomerPortal({
                   </div>
                 )}
 
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-md p-3.5">
+                  <div>
+                    <span className="text-slate-500 block">Current Status</span>
+                    <span className="font-semibold text-[#0B1F3A]">{selectedShipment.status}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Current Location</span>
+                    <span className="font-medium text-slate-800">{selectedShipment.currentLocation}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Estimated Arrival</span>
+                    <span className="font-mono text-slate-800 tabular-nums">
+                      {new Date(selectedShipment.estimatedDelivery).toLocaleString(undefined, {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })}
+                    </span>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   {DOC_OPTIONS.map((docOpt) => {
                     const inv = invoices.find((i) => i.id === selectedShipment.invoiceId);
@@ -1353,6 +1373,51 @@ export function CustomerPortal({
                       </button>
                     );
                   })}
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-slate-200">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[#0B1F3A]">Tracking Timeline</span>
+                    <span className="text-slate-500 font-mono tabular-nums">
+                      Updated{' '}
+                      {new Date(selectedShipment.updatedAt).toLocaleString(undefined, {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto border border-slate-200 rounded-md">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <tr>
+                          <th className="py-2 px-3 font-semibold">Date & Time</th>
+                          <th className="py-2 px-3 font-semibold">Status</th>
+                          <th className="py-2 px-3 font-semibold">Location</th>
+                          <th className="py-2 px-3 font-semibold">Update Note</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {[...selectedShipment.events]
+                          .filter((ev) => ev.publicVisible !== false)
+                          .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+                          .map((ev) => (
+                            <tr key={ev.id}>
+                              <td className="py-2 px-3 font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                                {new Date(ev.timestamp).toLocaleString(undefined, {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })}
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                                {ev.status}
+                              </td>
+                              <td className="py-2 px-3 text-slate-700">{ev.location}</td>
+                              <td className="py-2 px-3 text-slate-600">{ev.notes}</td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
             )}
@@ -1394,8 +1459,12 @@ export function CustomerPortal({
                           {item.shipment.origin.city} ({item.shipment.origin.country}) →{' '}
                           {item.shipment.destination.city} ({item.shipment.destination.country})
                         </div>
-                        <div className="text-xs font-mono text-slate-500 pt-1">
-                          Est. {new Date(item.shipment.estimatedDelivery).toLocaleDateString()}
+                        <div className="text-xs font-mono text-slate-500 pt-1 tabular-nums">
+                          Est.{' '}
+                          {new Date(item.shipment.estimatedDelivery).toLocaleString(undefined, {
+                            dateStyle: 'medium',
+                            timeStyle: 'short',
+                          })}
                         </div>
                       </>
                     ) : (

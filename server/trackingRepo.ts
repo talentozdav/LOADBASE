@@ -42,10 +42,11 @@ export function sanitizePublicTrackingRecord(
         }
       : undefined;
 
-  // Strip internal-only operational notes from public customer tracking responses
+  // Strip internal-only operational fields and non-public events from public tracking responses
   const publicEvents: TrackingEvent[] = [...shipment.events]
-    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
-    .map(({ internalNotes: _internalOnly, ...ev }) => ev);
+    .filter((ev) => ev.publicVisible !== false)
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    .map(({ internalNotes: _internalOnly, staffId: _staffId, operatorRole: _operatorRole, ...ev }) => ev);
 
   return {
     id: shipment.id,
@@ -93,6 +94,18 @@ export function sanitizePublicTrackingRecord(
   };
 }
 
+export function sanitizeCustomerShipmentRecord(shipment: ShipmentRecord): ShipmentRecord {
+  const visibleEvents: TrackingEvent[] = [...shipment.events]
+    .filter((ev) => ev.publicVisible !== false)
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    .map(({ internalNotes: _internalOnly, staffId: _staffId, operatorRole: _operatorRole, ...ev }) => ev);
+
+  return {
+    ...shipment,
+    events: visibleEvents,
+  };
+}
+
 function mapSupabaseShipmentRow(
   row: Record<string, unknown>,
   eventRows: Array<Record<string, unknown>>
@@ -110,6 +123,7 @@ function mapSupabaseShipmentRow(
     timestamp: String(ev.occurred_at),
     notes: String(ev.notes),
     internalNotes: ev.internal_notes ? String(ev.internal_notes) : undefined,
+    publicVisible: ev.public_visible !== undefined ? Boolean(ev.public_visible) : true,
     handler: String(ev.handler),
     staffId: ev.staff_id ? String(ev.staff_id) : undefined,
     operatorRole: (ev.operator_role as TrackingEvent['operatorRole']) || 'warehouse_staff',
@@ -250,6 +264,139 @@ export async function findShipmentByTrackingOrPayload(rawCode: string): Promise<
   };
 }
 
+function matchesShipmentSearch(shipment: ShipmentRecord, search?: string): boolean {
+  const q = search?.trim().toLowerCase();
+  if (!q) return true;
+  return (
+    shipment.trackingNumber.toLowerCase().includes(q) ||
+    shipment.senderName.toLowerCase().includes(q) ||
+    (shipment.senderCompany || '').toLowerCase().includes(q) ||
+    shipment.customerEmail.toLowerCase().includes(q) ||
+    shipment.recipientName.toLowerCase().includes(q) ||
+    (shipment.recipientCompany || '').toLowerCase().includes(q) ||
+    shipment.recipientCity.toLowerCase().includes(q) ||
+    shipment.senderCity.toLowerCase().includes(q) ||
+    shipment.currentLocation.toLowerCase().includes(q)
+  );
+}
+
+export async function listShipmentsForActor(params: {
+  userId: string;
+  role: UserRole;
+  isStaff: boolean;
+  search?: string;
+}): Promise<{ shipments: ShipmentRecord[]; dataSource: TrackingDataSource }> {
+  const s = store.getState();
+  const client = getSupabaseAdminClient();
+  let combined: ShipmentRecord[] = [];
+  let dataSource: TrackingDataSource = 'local_demo_store';
+
+  if (client) {
+    dataSource = 'supabase_postgresql';
+    let query = client.from('shipments').select('*').order('created_at', { ascending: false }).limit(250);
+
+    if (!params.isStaff) {
+      query = query.eq('customer_id', params.userId);
+    } else if (params.role === 'delivery_driver') {
+      query = query.eq('assigned_driver_id', params.userId);
+    }
+
+    const { data: rows, error } = await query;
+    if (error) {
+      throw new Error(`Supabase shipments query failed: ${error.message}`);
+    }
+
+    const shipmentRows = (rows || []) as Array<Record<string, unknown>>;
+    if (shipmentRows.length > 0) {
+      const shipmentIds = shipmentRows.map((r) => String(r.id));
+      const { data: evRows, error: evErr } = await client
+        .from('tracking_events')
+        .select('*')
+        .in('shipment_id', shipmentIds)
+        .order('occurred_at', { ascending: false });
+
+      if (evErr) {
+        throw new Error(`Supabase tracking events query failed: ${evErr.message}`);
+      }
+
+      const eventsByShipment = new Map<string, Array<Record<string, unknown>>>();
+      for (const ev of (evRows || []) as Array<Record<string, unknown>>) {
+        const sid = String(ev.shipment_id);
+        const list = eventsByShipment.get(sid) || [];
+        list.push(ev);
+        eventsByShipment.set(sid, list);
+      }
+
+      combined = shipmentRows.map((r) =>
+        mapSupabaseShipmentRow(r, eventsByShipment.get(String(r.id)) || [])
+      );
+    }
+
+    if (params.role === 'collection_courier') {
+      const myPickupIds = new Set(
+        s.pickups.filter((p) => p.assignedCourierId === params.userId && p.shipmentId).map((p) => p.shipmentId!)
+      );
+      combined = combined.filter((sh) => myPickupIds.has(sh.id));
+    }
+
+    if (process.env.NODE_ENV !== 'production') {
+      const seenTracking = new Set(combined.map((sh) => sh.trackingNumber.toUpperCase()));
+      for (const localSh of s.shipments) {
+        if (seenTracking.has(localSh.trackingNumber.toUpperCase())) continue;
+        if (!params.isStaff && localSh.customerId !== params.userId) continue;
+        if (params.role === 'delivery_driver' && localSh.assignedDriverId !== params.userId) continue;
+        if (params.role === 'collection_courier') {
+          const myPickupIds = new Set(
+            s.pickups.filter((p) => p.assignedCourierId === params.userId && p.shipmentId).map((p) => p.shipmentId!)
+          );
+          if (!myPickupIds.has(localSh.id)) continue;
+        }
+        combined.push({ ...localSh, dataSource: 'local_demo_store' });
+      }
+    }
+  } else {
+    if (!params.isStaff) {
+      combined = s.shipments.filter((sh) => sh.customerId === params.userId);
+    } else if (params.role === 'delivery_driver') {
+      combined = s.shipments.filter((sh) => sh.assignedDriverId === params.userId);
+    } else if (params.role === 'collection_courier') {
+      const myPickupIds = new Set(
+        s.pickups.filter((p) => p.assignedCourierId === params.userId && p.shipmentId).map((p) => p.shipmentId!)
+      );
+      combined = s.shipments.filter((sh) => myPickupIds.has(sh.id));
+    } else {
+      combined = [...s.shipments];
+    }
+  }
+
+  const filtered = combined
+    .filter((sh) => matchesShipmentSearch(sh, params.search))
+    .map((sh) => (params.isStaff ? sh : sanitizeCustomerShipmentRecord(sh)));
+
+  return { shipments: filtered, dataSource };
+}
+
+export async function getStaffShipmentTrackingDetail(trackingNumber: string): Promise<{
+  shipment: ShipmentRecord | null;
+  dataSource: TrackingDataSource;
+}> {
+  const found = await findShipmentByTrackingOrPayload(trackingNumber);
+  if (!found.shipment) return found;
+  const sortedEvents = [...found.shipment.events]
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    .map((ev) => ({
+      ...ev,
+      publicVisible: ev.publicVisible !== false,
+    }));
+  return {
+    shipment: {
+      ...found.shipment,
+      events: sortedEvents,
+    },
+    dataSource: found.dataSource,
+  };
+}
+
 export async function listFacilitiesFromRepo(): Promise<{
   facilities: FacilityRecord[];
   dataSource: TrackingDataSource;
@@ -375,6 +522,7 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
         scan_method: params.scanMethod,
         notes: params.notes,
         internal_notes: params.internalNotes || null,
+        public_visible: true,
         handler: params.handlerName,
         staff_id: UUID_REGEX.test(params.staffId) ? params.staffId : null,
         operator_role: params.operatorRole,
@@ -488,6 +636,7 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
     timestamp: nowIso,
     notes: params.notes,
     internalNotes: params.internalNotes,
+    publicVisible: true,
     handler: params.handlerName,
     staffId: params.staffId,
     operatorRole: params.operatorRole,
@@ -516,6 +665,237 @@ export async function appendImmutableScanEvent(params: RecordScanParams): Promis
 
   store.save();
   return { shipment: { ...shipment, dataSource: 'local_demo_store' }, dataSource: 'local_demo_store' };
+}
+
+export interface ManualTrackingUpdateParams {
+  trackingNumber: string;
+  status: ShipmentStatus;
+  currentLocation: string;
+  estimatedDelivery?: string | null;
+  publicNote?: string;
+  internalNote?: string;
+  publicVisible: boolean;
+  staffId: string;
+  handlerName: string;
+  operatorRole: UserRole;
+}
+
+const MANUAL_TRACKING_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
+  'super_admin',
+  'operations_admin',
+  'warehouse_staff',
+]);
+
+const EXCEPTION_TRACKING_STATUSES: ReadonlySet<ShipmentStatus> = new Set([
+  'Customs Hold',
+  'Shipment Delayed',
+  'Shipment Damaged',
+  'Shipment Lost',
+  'Delivery attempted',
+  'Pickup Failed',
+]);
+
+export async function recordManualTrackingUpdate(params: ManualTrackingUpdateParams): Promise<{
+  shipment?: ShipmentRecord;
+  event?: TrackingEvent;
+  dataSource: TrackingDataSource;
+  statusCode?: number;
+  error?: string;
+}> {
+  if (!MANUAL_TRACKING_ALLOWED_ROLES.has(params.operatorRole)) {
+    return {
+      error: 'Only authorized operations administrators and operational staff can update tracking records.',
+      statusCode: 403,
+      dataSource: 'local_demo_store',
+    };
+  }
+
+  const cleanTracking = params.trackingNumber.trim().toUpperCase();
+  const cleanLocation = params.currentLocation.trim();
+  if (!cleanTracking) {
+    return { error: 'Tracking number is required.', statusCode: 400, dataSource: 'local_demo_store' };
+  }
+  if (!cleanLocation) {
+    return { error: 'Current location is required.', statusCode: 400, dataSource: 'local_demo_store' };
+  }
+  if (!ALL_SHIPMENT_STATUSES.includes(params.status)) {
+    return {
+      error: `Invalid shipment status "${params.status}". Must match Supabase shipment_stage enum.`,
+      statusCode: 400,
+      dataSource: 'local_demo_store',
+    };
+  }
+
+  let parsedEtaIso: string | null = null;
+  if (params.estimatedDelivery && params.estimatedDelivery.trim().length > 0) {
+    const parsed = new Date(params.estimatedDelivery.trim());
+    if (Number.isNaN(parsed.getTime())) {
+      return {
+        error: 'Estimated arrival date/time must be a valid timestamp.',
+        statusCode: 400,
+        dataSource: 'local_demo_store',
+      };
+    }
+    parsedEtaIso = parsed.toISOString();
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanPublicNote =
+    (params.publicNote || '').trim() ||
+    `Status updated to ${params.status} at ${cleanLocation}.`;
+  const cleanInternalNote = (params.internalNote || '').trim() || undefined;
+  const isException = EXCEPTION_TRACKING_STATUSES.has(params.status);
+
+  const client = getSupabaseAdminClient();
+  if (client) {
+    // Verify active staff membership against Supabase "staff" table when UUID actor is provided
+    if (UUID_REGEX.test(params.staffId)) {
+      const { data: staffRow, error: staffErr } = await client
+        .from('staff')
+        .select('id, role, active, full_name')
+        .eq('id', params.staffId)
+        .maybeSingle();
+
+      if (staffErr) {
+        return {
+          error: `Unable to verify staff authorization: ${staffErr.message}`,
+          statusCode: 500,
+          dataSource: 'supabase_postgresql',
+        };
+      }
+      if (!staffRow || !staffRow.active || !MANUAL_TRACKING_ALLOWED_ROLES.has(staffRow.role as UserRole)) {
+        return {
+          error: 'Staff account is missing, inactive, or lacks tracking management privileges in Supabase.',
+          statusCode: 403,
+          dataSource: 'supabase_postgresql',
+        };
+      }
+    }
+
+    const { data: sbExists, error: lookupErr } = await client
+      .from('shipments')
+      .select('id, tracking_number')
+      .eq('tracking_number', cleanTracking)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return {
+        error: `Supabase shipment lookup failed: ${lookupErr.message}`,
+        statusCode: 500,
+        dataSource: 'supabase_postgresql',
+      };
+    }
+
+    if (sbExists) {
+      const { data: rpcResult, error: rpcErr } = await client.rpc('add_manual_tracking_update', {
+        p_tracking_number: cleanTracking,
+        p_status: params.status,
+        p_current_location: cleanLocation,
+        p_estimated_delivery: parsedEtaIso,
+        p_public_note: cleanPublicNote,
+        p_internal_note: cleanInternalNote || null,
+        p_public_visible: Boolean(params.publicVisible),
+        p_staff_id: UUID_REGEX.test(params.staffId) ? params.staffId : null,
+        p_handler_name: params.handlerName,
+        p_operator_role: params.operatorRole,
+      });
+
+      if (rpcErr) {
+        return {
+          error: `Supabase add_manual_tracking_update() failed: ${rpcErr.message}`,
+          statusCode: 500,
+          dataSource: 'supabase_postgresql',
+        };
+      }
+
+      const refreshed = await getStaffShipmentTrackingDetail(cleanTracking);
+      const updatedShipment = refreshed.shipment;
+      if (updatedShipment) {
+        // Keep in-memory store cache aligned if record also exists there
+        const s = store.getState();
+        const localIdx = s.shipments.findIndex((sh) => sh.trackingNumber.toUpperCase() === cleanTracking);
+        if (localIdx >= 0) {
+          s.shipments[localIdx] = updatedShipment;
+          store.save();
+        }
+      }
+
+      const rpcPayload = (rpcResult || {}) as Record<string, unknown>;
+      const matchedEvent =
+        updatedShipment?.events.find((ev) => ev.id === String(rpcPayload.event_id || '')) ||
+        updatedShipment?.events[0];
+
+      return {
+        shipment: updatedShipment || undefined,
+        event: matchedEvent,
+        dataSource: 'supabase_postgresql',
+      };
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+      return {
+        error: `Shipment not found for tracking number: ${cleanTracking}`,
+        statusCode: 404,
+        dataSource: 'supabase_postgresql',
+      };
+    }
+  }
+
+  // Local store fallback (non-production / tests)
+  const s = store.getState();
+  const actorUser = s.users.find((u) => u.id === params.staffId);
+  if (!actorUser || !MANUAL_TRACKING_ALLOWED_ROLES.has(actorUser.role)) {
+    return {
+      error: 'Authorized operations staff membership could not be verified.',
+      statusCode: 403,
+      dataSource: 'local_demo_store',
+    };
+  }
+
+  const shipment = s.shipments.find((sh) => sh.trackingNumber.toUpperCase() === cleanTracking);
+  if (!shipment) {
+    return {
+      error: `Shipment not found for tracking number: ${cleanTracking}`,
+      statusCode: 404,
+      dataSource: 'local_demo_store',
+    };
+  }
+
+  const newEvent: TrackingEvent = {
+    id: `ev_${crypto.randomUUID().slice(0, 8)}`,
+    shipmentId: shipment.id,
+    trackingNumber: shipment.trackingNumber,
+    status: params.status,
+    location: cleanLocation,
+    facilityCode: shipment.currentFacilityCode,
+    scanMethod: 'Manual Ops Update',
+    timestamp: nowIso,
+    notes: cleanPublicNote,
+    internalNotes: cleanInternalNote,
+    publicVisible: Boolean(params.publicVisible),
+    handler: params.handlerName,
+    staffId: params.staffId,
+    operatorRole: params.operatorRole,
+    exception: isException,
+  };
+
+  shipment.status = params.status;
+  shipment.currentLocation = cleanLocation;
+  if (parsedEtaIso) {
+    shipment.estimatedDelivery = parsedEtaIso;
+  }
+  shipment.exceptionMessage = isException && params.publicVisible ? cleanPublicNote : undefined;
+  shipment.updatedAt = nowIso;
+  shipment.events.push(newEvent);
+
+  store.save();
+
+  const detail = await getStaffShipmentTrackingDetail(cleanTracking);
+  return {
+    shipment: detail.shipment || { ...shipment, dataSource: 'local_demo_store' },
+    event: newEvent,
+    dataSource: 'local_demo_store',
+  };
 }
 
 export async function recordFacilityTransfer(params: {
@@ -799,6 +1179,7 @@ export async function syncCreatedShipmentToSupabase(shipment: ShipmentRecord): P
       scan_method: ev.scanMethod || 'System Event',
       notes: ev.notes,
       internal_notes: ev.internalNotes || null,
+      public_visible: ev.publicVisible !== false,
       handler: ev.handler,
       operator_role: ev.operatorRole || 'customer',
       occurred_at: ev.timestamp,

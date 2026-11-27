@@ -185,7 +185,7 @@ export async function testSupabaseLiveConnection(): Promise<{
       return {
         connected: true,
         status: 'schema_incomplete',
-        message: `Connected to Supabase, but schema migration is incomplete. Missing tables: [${missingTables.join(', ')}]. Missing buckets: [${missingBuckets.join(', ')}]. Execute 0001_loadbaze_core.sql, 0002_tracking_engine_hardening.sql, and 0003_production_readiness.sql.`,
+        message: `Connected to Supabase, but schema migration is incomplete. Missing tables: [${missingTables.join(', ')}]. Missing buckets: [${missingBuckets.join(', ')}]. Execute migrations 0001_loadbaze_core.sql through 0004_manual_tracking_management.sql.`,
         tablesChecked,
         bucketsChecked,
         latencyMs: Date.now() - start,

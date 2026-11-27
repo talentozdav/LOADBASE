@@ -62,8 +62,12 @@ import {
   clearDriverGpsLocation,
   findShipmentByTrackingOrPayload,
   generateUnpredictableTrackingNumber,
+  getStaffShipmentTrackingDetail,
   listFacilitiesFromRepo,
+  listShipmentsForActor,
   recordFacilityTransfer,
+  recordManualTrackingUpdate,
+  sanitizeCustomerShipmentRecord,
   sanitizePublicTrackingRecord,
   syncCreatedShipmentToSupabase,
   syncFacilityToSupabase,
@@ -767,7 +771,7 @@ app.get('/api/auth/export-data', requireAuth, (req: AuthenticatedRequest, res) =
     exportedAt: new Date().toISOString(),
     gdprNotice: 'Personal data export under GDPR Article 20.',
     profile: store.toPublicUser(user),
-    shipments: s.shipments.filter((x) => x.customerId === uid),
+    shipments: s.shipments.filter((x) => x.customerId === uid).map(sanitizeCustomerShipmentRecord),
     invoices: s.invoices.filter((x) => x.customerId === uid),
     addresses: s.addresses.filter((x) => x.customerId === uid),
     tickets: s.tickets.filter((x) => x.customerId === uid),
@@ -778,25 +782,22 @@ app.get('/api/auth/export-data', requireAuth, (req: AuthenticatedRequest, res) =
 // CUSTOMER SHIPMENTS, BULK CSV, INVOICES, PICKUPS, ADDRESSES, SUPPORT
 // ============================================================================
 
-app.get('/api/shipments', requireAuth, requirePersistenceAvailable, (req: AuthenticatedRequest, res) => {
-  const s = store.getState();
+app.get('/api/shipments', requireAuth, requirePersistenceAvailable, async (req: AuthenticatedRequest, res) => {
   const auth = req.authUser!;
-  if (!isStaffRole(auth.role)) {
-    res.json({ shipments: s.shipments.filter((sh) => sh.customerId === auth.sub) });
-    return;
+  const search = sanitizeText(req.query?.search, 120) || undefined;
+  try {
+    const { shipments, dataSource } = await listShipmentsForActor({
+      userId: auth.sub,
+      role: auth.role,
+      isStaff: isStaffRole(auth.role),
+      search,
+    });
+    res.json({ shipments, dataSource });
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to retrieve shipments.',
+    });
   }
-  if (auth.role === 'delivery_driver') {
-    res.json({ shipments: s.shipments.filter((sh) => sh.assignedDriverId === auth.sub) });
-    return;
-  }
-  if (auth.role === 'collection_courier') {
-    const myPickupShipmentIds = new Set(
-      s.pickups.filter((p) => p.assignedCourierId === auth.sub && p.shipmentId).map((p) => p.shipmentId!)
-    );
-    res.json({ shipments: s.shipments.filter((sh) => myPickupShipmentIds.has(sh.id)) });
-    return;
-  }
-  res.json({ shipments: s.shipments });
 });
 
 async function createShipmentFromPayload(
@@ -1106,7 +1107,7 @@ app.post('/api/shipments', requireAuth, requirePersistenceAvailable, rateLimit('
   }
   if (result.duplicate) {
     res.status(200).json({
-      shipment: result.shipment,
+      shipment: user.role === 'customer' ? sanitizeCustomerShipmentRecord(result.shipment) : result.shipment,
       dataSource: result.shipment.dataSource || 'local_demo_store',
       idempotentReplay: true,
     });
@@ -1114,7 +1115,10 @@ app.post('/api/shipments', requireAuth, requirePersistenceAvailable, rateLimit('
   }
   const dataSource = await syncCreatedShipmentToSupabase(result.shipment);
   result.shipment.dataSource = dataSource;
-  res.status(201).json({ shipment: result.shipment, dataSource });
+  res.status(201).json({
+    shipment: user.role === 'customer' ? sanitizeCustomerShipmentRecord(result.shipment) : result.shipment,
+    dataSource,
+  });
 });
 
 app.post('/api/shipments/bulk', requireAuth, requirePersistenceAvailable, rateLimit('bulk_shipment', 10, 60_000), async (req: AuthenticatedRequest, res) => {
@@ -1137,7 +1141,7 @@ app.post('/api/shipments/bulk', requireAuth, requirePersistenceAvailable, rateLi
     });
     if (out.shipment) {
       out.shipment.dataSource = await syncCreatedShipmentToSupabase(out.shipment);
-      created.push(out.shipment);
+      created.push(user.role === 'customer' ? sanitizeCustomerShipmentRecord(out.shipment) : out.shipment);
     } else {
       errors.push({ rowIndex: idx + 1, error: out.error || 'Invalid row' });
     }
@@ -1995,6 +1999,150 @@ app.patch(
     });
 
     res.json({ shipment: outcome.shipment, dataSource: outcome.dataSource });
+  }
+);
+
+// Manual Shipment Tracking Management: Inspect full history + submit atomic tracking updates
+app.get(
+  '/api/admin/tracking/:trackingNumber',
+  requireAuth,
+  requirePersistenceAvailable,
+  requireRoles(['super_admin', 'operations_admin', 'warehouse_staff', 'customer_support']),
+  async (req: AuthenticatedRequest, res) => {
+    const trackingNumber = sanitizeText(req.params.trackingNumber, 60).toUpperCase();
+    if (!trackingNumber) {
+      res.status(400).json({ error: 'Tracking number is required.' });
+      return;
+    }
+    try {
+      const result = await getStaffShipmentTrackingDetail(trackingNumber);
+      if (!result.shipment) {
+        res.status(404).json({ error: `Shipment not found for tracking number ${trackingNumber}.` });
+        return;
+      }
+      res.json({ shipment: result.shipment, dataSource: result.dataSource });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch shipment tracking detail.',
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/tracking/update',
+  requireAuth,
+  requirePersistenceAvailable,
+  rateLimit('manual_tracking_update', 40, 60_000),
+  requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
+  async (req: AuthenticatedRequest, res) => {
+    const auth = req.authUser!;
+    const trackingNumber = sanitizeText(req.body?.trackingNumber, 60).toUpperCase();
+    const status = sanitizeText(req.body?.status, 60) as ShipmentStatus;
+    const currentLocation = sanitizeText(req.body?.currentLocation, 160);
+    const estimatedArrivalDate = sanitizeText(req.body?.estimatedArrivalDate, 20);
+    const estimatedArrivalTime = sanitizeText(req.body?.estimatedArrivalTime, 12);
+    const rawEstimatedDelivery = sanitizeText(req.body?.estimatedDelivery, 40);
+    const publicNote = sanitizeText(req.body?.publicNote, 500);
+    const internalNote = sanitizeText(req.body?.internalNote, 800);
+    const publicVisible =
+      typeof req.body?.publicVisible === 'boolean' ? req.body.publicVisible : true;
+
+    if (!trackingNumber) {
+      res.status(400).json({ error: 'Tracking number is required.' });
+      return;
+    }
+    if (!ALL_SHIPMENT_STATUSES.includes(status)) {
+      res.status(400).json({ error: `Invalid shipment status "${status}".` });
+      return;
+    }
+    if (!currentLocation) {
+      res.status(400).json({ error: 'Current location is required.' });
+      return;
+    }
+
+    let resolvedEstimatedDelivery: string | null = null;
+    if (rawEstimatedDelivery) {
+      const parsed = new Date(rawEstimatedDelivery);
+      if (Number.isNaN(parsed.getTime())) {
+        res.status(400).json({ error: 'Invalid estimated delivery date/time.' });
+        return;
+      }
+      resolvedEstimatedDelivery = parsed.toISOString();
+    } else if (estimatedArrivalTime && !estimatedArrivalDate) {
+      res.status(400).json({ error: 'Provide an estimated arrival date when specifying an arrival time.' });
+      return;
+    } else if (estimatedArrivalDate) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(estimatedArrivalDate)) {
+        res.status(400).json({ error: 'Estimated arrival date must use YYYY-MM-DD format.' });
+        return;
+      }
+      const timePart = estimatedArrivalTime || '17:00';
+      if (!/^\d{2}:\d{2}(:\d{2})?$/.test(timePart)) {
+        res.status(400).json({ error: 'Estimated arrival time must use HH:MM format.' });
+        return;
+      }
+      const normalizedTime = timePart.length === 5 ? `${timePart}:00` : timePart;
+      const parsed = new Date(`${estimatedArrivalDate}T${normalizedTime}Z`);
+      if (Number.isNaN(parsed.getTime())) {
+        res.status(400).json({ error: 'Estimated arrival date and time could not be parsed.' });
+        return;
+      }
+      resolvedEstimatedDelivery = parsed.toISOString();
+    }
+
+    const s = store.getState();
+    const actor = s.users.find((u) => u.id === auth.sub);
+    const handlerName = actor?.fullName || auth.email;
+
+    const outcome = await recordManualTrackingUpdate({
+      trackingNumber,
+      status,
+      currentLocation,
+      estimatedDelivery: resolvedEstimatedDelivery,
+      publicNote,
+      internalNote,
+      publicVisible,
+      staffId: auth.sub,
+      handlerName,
+      operatorRole: auth.role,
+    });
+
+    if (outcome.error || !outcome.shipment) {
+      res.status(outcome.statusCode || 400).json({
+        error: outcome.error || 'Unable to save manual tracking update.',
+      });
+      return;
+    }
+
+    if (publicVisible) {
+      const customer = s.users.find((u) => u.id === outcome.shipment!.customerId);
+      await dispatchTransactionalNotification({
+        userId: outcome.shipment.customerId,
+        email: outcome.shipment.recipientEmail || outcome.shipment.customerEmail,
+        phone: outcome.shipment.recipientPhone,
+        prefs: customer?.notificationPrefs,
+        subject: `Tracking Update (${status}): ${outcome.shipment.trackingNumber}`,
+        body: `${publicNote || status} · Location: ${outcome.shipment.currentLocation}`,
+        trackingNumber: outcome.shipment.trackingNumber,
+      });
+    }
+
+    store.addAudit({
+      actorId: auth.sub,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      action: 'MANUAL_TRACKING_UPDATED',
+      target: outcome.shipment.trackingNumber,
+      details: `${status} @ ${outcome.shipment.currentLocation} (publicVisible=${publicVisible}, source=${outcome.dataSource})`,
+      ip: req.ip || 'unknown',
+    });
+
+    res.json({
+      shipment: outcome.shipment,
+      event: outcome.event,
+      dataSource: outcome.dataSource,
+    });
   }
 );
 

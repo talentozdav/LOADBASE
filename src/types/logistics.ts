@@ -234,15 +234,35 @@ export interface TrackingEvent {
   facilityId?: string;
   facilityCode?: string;
   facilityName?: string;
-  scanMethod?: 'Barcode Scan' | 'QR Scan' | 'Camera Scan' | 'System Event' | 'POD Signature' | 'Linehaul Milestone';
+  scanMethod?:
+    | 'Barcode Scan'
+    | 'QR Scan'
+    | 'Camera Scan'
+    | 'System Event'
+    | 'POD Signature'
+    | 'Linehaul Milestone'
+    | 'Manual Ops Update';
   timestamp: string;
   notes: string;
   internalNotes?: string;
+  publicVisible?: boolean;
   handler: string;
   staffId?: string;
   operatorRole?: UserRole | 'system';
   failedDeliveryReason?: string;
   exception?: boolean;
+}
+
+export interface ManualTrackingUpdatePayload {
+  trackingNumber: string;
+  status: ShipmentStatus;
+  currentLocation: string;
+  estimatedArrivalDate?: string;
+  estimatedArrivalTime?: string;
+  estimatedDelivery?: string;
+  publicNote: string;
+  internalNote?: string;
+  publicVisible: boolean;
 }
 
 export interface DriverGpsSnapshot {

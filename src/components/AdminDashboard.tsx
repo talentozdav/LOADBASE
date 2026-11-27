@@ -6,7 +6,11 @@ import {
   Building2,
   Camera,
   CheckCircle2,
+  ClipboardList,
+  Clock,
   DollarSign,
+  Eye,
+  EyeOff,
   Globe,
   LifeBuoy,
   MapPin,
@@ -14,12 +18,14 @@ import {
   Package,
   Plug,
   QrCode,
+  Search,
   ShieldAlert,
   Truck,
   Users,
   X,
 } from 'lucide-react';
 import {
+  EXTENDED_LIFECYCLE_STATUSES,
   SHIPMENT_STATUSES,
   type AuditLogRecord,
   type CargoManifestRecord,
@@ -47,6 +53,7 @@ interface AdminDashboardProps {
 
 type AdminTab =
   | 'driver_app'
+  | 'tracking_management'
   | 'scanner'
   | 'operations'
   | 'facilities'
@@ -256,6 +263,105 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
   const [integrationTests, setIntegrationTests] = useState<
     Record<string, { ok: boolean; status: string; message: string; latencyMs: number }>
   >({});
+
+  // Manual Shipment Tracking Management state
+  const [trackingSearch, setTrackingSearch] = useState('');
+  const [selectedTrackingShipment, setSelectedTrackingShipment] = useState<ShipmentRecord | null>(null);
+  const [loadingTrackingDetail, setLoadingTrackingDetail] = useState(false);
+  const [savingManualTrack, setSavingManualTrack] = useState(false);
+  const [manualTrackForm, setManualTrackForm] = useState({
+    trackingNumber: '',
+    currentLocation: '',
+    status: 'Shipment booking' as ShipmentStatus,
+    estimatedArrivalDate: '',
+    estimatedArrivalTime: '',
+    publicNote: '',
+    internalNote: '',
+    publicVisible: true,
+  });
+
+  const splitIsoToUtcDateTime = (iso?: string): { date: string; time: string } => {
+    if (!iso) return { date: '', time: '' };
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return { date: '', time: '' };
+    const isoStr = parsed.toISOString();
+    return {
+      date: isoStr.slice(0, 10),
+      time: isoStr.slice(11, 16),
+    };
+  };
+
+  const populateManualTrackForm = (sh: ShipmentRecord) => {
+    const eta = splitIsoToUtcDateTime(sh.estimatedDelivery);
+    setManualTrackForm({
+      trackingNumber: sh.trackingNumber,
+      currentLocation: sh.currentLocation,
+      status: sh.status,
+      estimatedArrivalDate: eta.date,
+      estimatedArrivalTime: eta.time,
+      publicNote: '',
+      internalNote: '',
+      publicVisible: true,
+    });
+  };
+
+  const handleOpenTrackingRecord = async (sh: ShipmentRecord) => {
+    setSelectedTrackingShipment(sh);
+    populateManualTrackForm(sh);
+    setError(null);
+    setLoadingTrackingDetail(true);
+    try {
+      const detail = await apiRequest<{ shipment: ShipmentRecord }>(
+        `/api/admin/tracking/${encodeURIComponent(sh.trackingNumber)}`
+      );
+      if (detail.shipment) {
+        setSelectedTrackingShipment(detail.shipment);
+        populateManualTrackForm(detail.shipment);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to load full tracking record.');
+    } finally {
+      setLoadingTrackingDetail(false);
+    }
+  };
+
+  const handleSaveManualTracking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualTrackForm.trackingNumber) return;
+    setSavingManualTrack(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ shipment: ShipmentRecord; dataSource?: string }>(
+        '/api/admin/tracking/update',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            trackingNumber: manualTrackForm.trackingNumber,
+            currentLocation: manualTrackForm.currentLocation,
+            status: manualTrackForm.status,
+            estimatedArrivalDate: manualTrackForm.estimatedArrivalDate || undefined,
+            estimatedArrivalTime: manualTrackForm.estimatedArrivalTime || undefined,
+            publicNote: manualTrackForm.publicNote,
+            internalNote: manualTrackForm.internalNote,
+            publicVisible: manualTrackForm.publicVisible,
+          }),
+        }
+      );
+      setSelectedTrackingShipment(res.shipment);
+      populateManualTrackForm(res.shipment);
+      setBanner(
+        `Tracking updated for ${res.shipment.trackingNumber}: "${res.shipment.status}" at ${res.shipment.currentLocation} (${
+          manualTrackForm.publicVisible ? 'Publicly visible' : 'Internal staff only'
+        }).`
+      );
+      await loadAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save manual tracking update.');
+    } finally {
+      setSavingManualTrack(false);
+    }
+  };
 
   const handleTestIntegration = async (id: string) => {
     setTestingIntegrationId(id);
@@ -876,6 +982,12 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
       roles: ['delivery_driver', 'operations_admin', 'super_admin'],
     },
     {
+      id: 'tracking_management',
+      label: 'Tracking Management',
+      icon: ClipboardList,
+      roles: ['super_admin', 'operations_admin', 'warehouse_staff'],
+    },
+    {
       id: 'scanner',
       label:
         user.role === 'delivery_driver'
@@ -1225,6 +1337,514 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
             )}
           </div>
         )}
+
+        {/* TAB: MANUAL SHIPMENT TRACKING MANAGEMENT */}
+        {tab === 'tracking_management' && (() => {
+          const query = trackingSearch.trim().toLowerCase();
+          const matchingShipments = shipments.filter((sh) => {
+            if (!query) return true;
+            return (
+              sh.trackingNumber.toLowerCase().includes(query) ||
+              sh.senderName.toLowerCase().includes(query) ||
+              (sh.senderCompany || '').toLowerCase().includes(query) ||
+              sh.customerEmail.toLowerCase().includes(query) ||
+              sh.recipientName.toLowerCase().includes(query) ||
+              (sh.recipientCompany || '').toLowerCase().includes(query) ||
+              sh.currentLocation.toLowerCase().includes(query)
+            );
+          });
+
+          const sortedHistory = selectedTrackingShipment
+            ? [...selectedTrackingShipment.events].sort(
+                (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+              )
+            : [];
+
+          return (
+            <div className="space-y-6">
+              {/* Search & Shipment Selector */}
+              <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-display font-bold text-[#0B1F3A]">
+                      Shipment Search & Tracking Directory
+                    </h2>
+                    <p className="text-xs text-slate-600">
+                      Search by tracking number, customer name or email, or recipient to inspect full tracking history and publish manual updates.
+                    </p>
+                  </div>
+                  <div className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                    Showing {matchingShipments.length} of {shipments.length} shipments
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={trackingSearch}
+                      onChange={(e) => setTrackingSearch(e.target.value)}
+                      placeholder="Search tracking number (e.g. LBZ-EUUS-849201), customer name, or recipient..."
+                      aria-label="Search shipments for tracking management"
+                      className="w-full h-10 pl-9 pr-3 text-sm bg-slate-50 border border-slate-300 rounded-md text-slate-900"
+                    />
+                  </div>
+                  {trackingSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setTrackingSearch('')}
+                      className="px-3.5 h-10 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                    >
+                      Clear Search
+                    </button>
+                  )}
+                </div>
+
+                {matchingShipments.length === 0 ? (
+                  <div className="p-6 border border-slate-200 rounded-md text-center text-sm text-slate-600">
+                    No shipments matched "{trackingSearch}". Clear the search filter or verify the tracking reference.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-md max-h-[300px] overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-3 font-semibold">Tracking #</th>
+                          <th className="py-2.5 px-3 font-semibold">Customer & Recipient</th>
+                          <th className="py-2.5 px-3 font-semibold">Status</th>
+                          <th className="py-2.5 px-3 font-semibold">Current Location</th>
+                          <th className="py-2.5 px-3 font-semibold">Est. Delivery</th>
+                          <th className="py-2.5 px-3 font-semibold text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {matchingShipments.map((sh) => {
+                          const isSelected = selectedTrackingShipment?.trackingNumber === sh.trackingNumber;
+                          const statusColor =
+                            sh.status === 'Delivered'
+                              ? 'text-[#16A34A]'
+                              : sh.status === 'Customs Hold' ||
+                                  sh.status === 'Shipment Delayed' ||
+                                  sh.status === 'Delivery attempted' ||
+                                  sh.status === 'Pickup Failed'
+                                ? 'text-[#D97706]'
+                                : sh.status === 'Shipment Damaged' ||
+                                    sh.status === 'Shipment Lost' ||
+                                    sh.status === 'Cancelled'
+                                  ? 'text-[#DC2626]'
+                                  : 'text-[#1D4ED8]';
+                          return (
+                            <tr
+                              key={sh.id}
+                              className={isSelected ? 'bg-orange-50/50' : 'hover:bg-slate-50'}
+                            >
+                              <td className="py-2.5 px-3 font-mono font-bold text-[#0B1F3A] whitespace-nowrap">
+                                {sh.trackingNumber}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700">
+                                <div className="font-medium text-slate-900">
+                                  {sh.senderName} → {sh.recipientName}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {sh.customerEmail} · {sh.recipientCity} ({sh.recipientCountry})
+                                </div>
+                              </td>
+                              <td className={`py-2.5 px-3 font-semibold whitespace-nowrap ${statusColor}`}>
+                                {sh.status}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700">{sh.currentLocation}</td>
+                              <td className="py-2.5 px-3 font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                                {new Date(sh.estimatedDelivery).toLocaleString(undefined, {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenTrackingRecord(sh)}
+                                  className={`px-3 py-1.5 text-xs font-semibold rounded cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[#EA580C] text-white'
+                                      : 'bg-[#0B1F3A] hover:bg-[#102A43] text-white'
+                                  }`}
+                                >
+                                  {isSelected ? 'Selected' : 'Open Tracking'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Selected Shipment Tracking Detail & Manual Update Form */}
+              {!selectedTrackingShipment ? (
+                <div className="bg-white border border-slate-200 rounded-lg p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-display font-bold text-[#0B1F3A]">
+                      Select a Shipment to Manage Tracking
+                    </h3>
+                    <p className="text-xs text-slate-600">
+                      Click "Open Tracking" on any shipment row above to view its complete tracking timeline and post a manual update.
+                    </p>
+                  </div>
+                  {matchingShipments[0] && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenTrackingRecord(matchingShipments[0])}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded-md cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Open First Shipment ({matchingShipments[0].trackingNumber})
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  {/* Selected Shipment Summary Strip */}
+                  <div className="bg-white border border-slate-200 rounded-lg p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs">
+                    <div>
+                      <span className="text-slate-500 block">Tracking Number</span>
+                      <span className="font-mono text-sm font-bold text-[#0B1F3A]">
+                        {selectedTrackingShipment.trackingNumber}
+                      </span>
+                      <span className="text-[11px] text-slate-500 block mt-0.5">
+                        {selectedTrackingShipment.senderCity} ({selectedTrackingShipment.senderCountry}) →{' '}
+                        {selectedTrackingShipment.recipientCity} ({selectedTrackingShipment.recipientCountry})
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Customer / Recipient</span>
+                      <span className="font-semibold text-slate-900 block">
+                        {selectedTrackingShipment.senderName}
+                      </span>
+                      <span className="text-slate-600 block">
+                        To: {selectedTrackingShipment.recipientName}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Current Status</span>
+                      <span className="font-semibold text-[#1D4ED8] text-sm block">
+                        {selectedTrackingShipment.status}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Current Location</span>
+                      <span className="font-medium text-slate-800 block">
+                        {selectedTrackingShipment.currentLocation}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Estimated Arrival (UTC)</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums block">
+                        {new Date(selectedTrackingShipment.estimatedDelivery).toLocaleString(undefined, {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                          timeZone: 'UTC',
+                        })}{' '}
+                        UTC
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-mono tabular-nums block">
+                        Updated{' '}
+                        {new Date(selectedTrackingShipment.updatedAt).toLocaleString(undefined, {
+                          dateStyle: 'short',
+                          timeStyle: 'short',
+                        })}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                    {/* Manual Tracking Update Form */}
+                    <form
+                      onSubmit={handleSaveManualTracking}
+                      className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 space-y-4"
+                    >
+                      <div className="border-b border-slate-100 pb-3">
+                        <h3 className="text-base font-display font-bold text-[#0B1F3A]">
+                          Manual Tracking Update
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Updates shipment status, location, ETA, and inserts a tracking event for {user.fullName}.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="mt-tracking-number"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Tracking Number (Read-Only)
+                        </label>
+                        <input
+                          id="mt-tracking-number"
+                          type="text"
+                          readOnly
+                          value={manualTrackForm.trackingNumber}
+                          className="w-full h-10 px-3 text-sm font-mono bg-slate-100 text-slate-700 border border-slate-300 rounded-md cursor-not-allowed"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="mt-current-location"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Current Location
+                        </label>
+                        <input
+                          id="mt-current-location"
+                          type="text"
+                          required
+                          value={manualTrackForm.currentLocation}
+                          onChange={(e) =>
+                            setManualTrackForm({ ...manualTrackForm, currentLocation: e.target.value })
+                          }
+                          placeholder="e.g. Frankfurt CargoCity Hub (DE)"
+                          className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="mt-status"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Shipment Status (Supabase Enum)
+                        </label>
+                        <select
+                          id="mt-status"
+                          value={manualTrackForm.status}
+                          onChange={(e) =>
+                            setManualTrackForm({
+                              ...manualTrackForm,
+                              status: e.target.value as ShipmentStatus,
+                            })
+                          }
+                          className="w-full h-10 px-3 text-sm border border-slate-300 rounded-md bg-white"
+                        >
+                          <optgroup label="Core 15 Courier Stages">
+                            {SHIPMENT_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Extended Lifecycle & Exception Stages">
+                            {EXTENDED_LIFECYCLE_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="mt-eta-date"
+                            className="block text-xs font-medium text-slate-700 mb-1"
+                          >
+                            Estimated Arrival Date
+                          </label>
+                          <input
+                            id="mt-eta-date"
+                            type="date"
+                            value={manualTrackForm.estimatedArrivalDate}
+                            onChange={(e) =>
+                              setManualTrackForm({
+                                ...manualTrackForm,
+                                estimatedArrivalDate: e.target.value,
+                              })
+                            }
+                            className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="mt-eta-time"
+                            className="block text-xs font-medium text-slate-700 mb-1"
+                          >
+                            Estimated Arrival Time (UTC)
+                          </label>
+                          <input
+                            id="mt-eta-time"
+                            type="time"
+                            value={manualTrackForm.estimatedArrivalTime}
+                            onChange={(e) =>
+                              setManualTrackForm({
+                                ...manualTrackForm,
+                                estimatedArrivalTime: e.target.value,
+                              })
+                            }
+                            className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-md"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="mt-public-note"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Public Tracking Update / Note
+                        </label>
+                        <textarea
+                          id="mt-public-note"
+                          rows={2}
+                          value={manualTrackForm.publicNote}
+                          onChange={(e) =>
+                            setManualTrackForm({ ...manualTrackForm, publicNote: e.target.value })
+                          }
+                          placeholder="Customer-visible status update (e.g. Cleared export inspection and loaded on transatlantic flight)."
+                          className="w-full p-2.5 text-sm border border-slate-300 rounded-md"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="mt-internal-note"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Internal Staff Note (Not visible to customers)
+                        </label>
+                        <textarea
+                          id="mt-internal-note"
+                          rows={2}
+                          value={manualTrackForm.internalNote}
+                          onChange={(e) =>
+                            setManualTrackForm({ ...manualTrackForm, internalNote: e.target.value })
+                          }
+                          placeholder="Private operations note (bay # / broker ref / hold escalation)..."
+                          className="w-full p-2.5 text-sm border border-slate-300 rounded-md bg-slate-50"
+                        />
+                      </div>
+
+                      <div className="p-3 border border-slate-200 rounded-md bg-slate-50 flex items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5 text-xs">
+                          {manualTrackForm.publicVisible ? (
+                            <Eye className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
+                          ) : (
+                            <EyeOff className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                          )}
+                          <div>
+                            <div className="font-semibold text-[#0B1F3A]">
+                              {manualTrackForm.publicVisible
+                                ? 'Update Visible to Customer'
+                                : 'Internal History Only (Hidden)'}
+                            </div>
+                            <div className="text-slate-500">
+                              {manualTrackForm.publicVisible
+                                ? 'Event will appear on public & customer tracking timelines.'
+                                : 'Event is hidden from public tracking and customer timelines.'}
+                            </div>
+                          </div>
+                        </div>
+                        <input
+                          id="mt-public-visible"
+                          type="checkbox"
+                          aria-label="Update visibility toggle"
+                          checked={manualTrackForm.publicVisible}
+                          onChange={(e) =>
+                            setManualTrackForm({
+                              ...manualTrackForm,
+                              publicVisible: e.target.checked,
+                            })
+                          }
+                          className="w-4 h-4 cursor-pointer shrink-0"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={savingManualTrack}
+                        className="w-full h-11 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md cursor-pointer disabled:opacity-60"
+                      >
+                        {savingManualTrack ? 'Saving Tracking Update...' : 'Save Tracking Update'}
+                      </button>
+                    </form>
+
+                    {/* Complete Tracking History (Includes Internal & Hidden Staff Updates) */}
+                    <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                        <div>
+                          <h3 className="text-base font-display font-bold text-[#0B1F3A]">
+                            Complete Tracking History ({sortedHistory.length})
+                          </h3>
+                          <p className="text-xs text-slate-500">
+                            Newest updates first · Includes public events, hidden updates, and internal staff notes.
+                          </p>
+                        </div>
+                        {loadingTrackingDetail && (
+                          <span className="text-xs text-slate-500 flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5" /> Syncing...
+                          </span>
+                        )}
+                      </div>
+
+                      {sortedHistory.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-4">No tracking events recorded yet.</p>
+                      ) : (
+                        <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
+                          {sortedHistory.map((ev) => {
+                            const isPublic = ev.publicVisible !== false;
+                            return (
+                              <div key={ev.id} className="py-3.5 space-y-1.5 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-semibold text-sm text-[#0B1F3A]">
+                                      {ev.status}
+                                    </span>
+                                    <span className="text-slate-300">·</span>
+                                    <span
+                                      className={`font-mono font-semibold uppercase text-[11px] ${
+                                        isPublic ? 'text-[#16A34A]' : 'text-[#D97706]'
+                                      }`}
+                                    >
+                                      {isPublic ? 'Public' : 'Internal Only'}
+                                    </span>
+                                  </div>
+                                  <span className="font-mono text-slate-500 tabular-nums">
+                                    {new Date(ev.timestamp).toLocaleString(undefined, {
+                                      dateStyle: 'medium',
+                                      timeStyle: 'short',
+                                    })}
+                                  </span>
+                                </div>
+                                <div className="text-slate-700 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  <span className="font-medium">{ev.location}</span>
+                                  {ev.facilityCode && (
+                                    <span className="font-mono text-[#1D4ED8]">{ev.facilityCode}</span>
+                                  )}
+                                  <span className="text-slate-400">·</span>
+                                  <span className="text-slate-500">
+                                    {ev.scanMethod || 'System Event'} · {ev.handler}
+                                  </span>
+                                </div>
+                                <p className="text-slate-700">{ev.notes}</p>
+                                {ev.internalNotes && (
+                                  <div className="p-2 bg-amber-50/70 border border-amber-200 rounded text-amber-950">
+                                    <span className="font-semibold">Internal Staff Note:</span>{' '}
+                                    {ev.internalNotes}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* TAB: BARCODE / QR / CAMERA SCANNER WORKBENCH */}
         {tab === 'scanner' && (
@@ -1676,7 +2296,19 @@ export function AdminDashboard({ user, onBackToPublic }: AdminDashboardProps) {
                             </select>
                           )}
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                        {['super_admin', 'operations_admin', 'warehouse_staff'].includes(user.role) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleOpenTrackingRecord(s);
+                              setTab('tracking_management');
+                            }}
+                            className="px-3 py-1.5 text-xs font-semibold text-[#0B1F3A] border border-slate-300 bg-white hover:bg-slate-50 rounded cursor-pointer"
+                          >
+                            Manage Tracking
+                          </button>
+                        )}
                         {allowedScanStatuses.length > 0 && (
                           <button
                             type="button"

@@ -90,6 +90,34 @@ const DEMO_TRACKING_SAMPLES = [
   { code: 'LBZ-GBUS-304912', label: 'London → Chicago (Delivered)' },
 ];
 
+const EXTENDED_STATUS_STAGE_MAP: Partial<Record<ShipmentStatus, number>> = {
+  'Order Created': 0,
+  'Payment Confirmed': 0,
+  'Pickup Scheduled': 1,
+  'Courier Assigned': 1,
+  'Pickup Completed': 2,
+  'Pickup Failed': 1,
+  'Arrived at Origin Facility': 3,
+  'Processing at Origin Facility': 4,
+  'Export Customs Cleared': 5,
+  'Departed Origin Facility': 6,
+  'Shipment Delayed': 7,
+  'Import Customs Cleared': 9,
+  'Customs Hold': 9,
+  'Arrived at Destination Facility': 10,
+  'Processing at Destination Facility': 10,
+  'Shipment Damaged': 13,
+  'Shipment Lost': 13,
+  'Return to Sender': 13,
+  Cancelled: 0,
+};
+
+function resolveLifecycleStageIndex(status: ShipmentStatus): number {
+  const direct = (SHIPMENT_STATUSES as readonly string[]).indexOf(status);
+  if (direct >= 0) return direct;
+  return EXTENDED_STATUS_STAGE_MAP[status] ?? 0;
+}
+
 export function HeroAndTracking({
   countries,
   facilities,
@@ -131,9 +159,13 @@ export function HeroAndTracking({
     }
   };
 
-  const currentStageIndex = trackingResult
-    ? (SHIPMENT_STATUSES as readonly string[]).indexOf(trackingResult.status)
-    : -1;
+  const currentStageIndex = trackingResult ? resolveLifecycleStageIndex(trackingResult.status) : -1;
+  const publicTimelineEvents = trackingResult
+    ? [...trackingResult.events]
+        .filter((ev) => ev.publicVisible !== false)
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    : [];
+  const latestPublicEvent = publicTimelineEvents[0];
 
   const visibleFacilities =
     facilityFilter === 'All' ? facilities : facilities.filter((f) => f.type === facilityFilter);
@@ -525,7 +557,13 @@ export function HeroAndTracking({
                     </p>
                     <p className="text-xs text-slate-700 mt-1 flex items-center gap-1 tabular-nums">
                       <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span>Est. {new Date(trackingResult.estimatedDelivery).toLocaleDateString()}</span>
+                      <span>
+                        Est. Arrival:{' '}
+                        {new Date(trackingResult.estimatedDelivery).toLocaleString(undefined, {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
+                      </span>
                     </p>
                   </div>
                 </div>
@@ -556,28 +594,30 @@ export function HeroAndTracking({
                 </div>
               )}
 
-              {/* Record Provenance + Optional Driver GPS & Proof of Delivery */}
-              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-600">
-                <div>
-                  <span className="font-semibold text-[#0B1F3A]">
-                    {trackingResult.isDemoShipment ? 'Demonstration Parcel' : 'Customer / Operational Parcel'}
-                  </span>
-                  <span className="mx-2 text-slate-300">·</span>
-                  <span>
-                    Source:{' '}
-                    <strong className="text-slate-800">
-                      {trackingResult.dataSource === 'supabase_postgresql'
-                        ? 'Supabase PostgreSQL'
-                        : 'Local Demo Store (Supabase Credentials Unset)'}
-                    </strong>
-                  </span>
-                  <span className="mx-2 text-slate-300">·</span>
-                  <span className="font-mono text-[#0B1F3A]">
-                    {trackingResult.carrierIntegrationMode || 'NINECARGO Courier Network'}
-                  </span>
+              {/* Latest Public Tracking Update + Record Summary */}
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-600">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="font-semibold text-[#0B1F3A]">
+                      {trackingResult.isDemoShipment ? 'Sample Tracking Record' : 'NINECARGO Tracked Parcel'}
+                    </span>
+                    <span className="text-slate-300">·</span>
+                    <span className="font-mono text-[#0B1F3A]">
+                      {trackingResult.carrierIntegrationMode || 'NINECARGO Courier Network'}
+                    </span>
+                  </div>
+                  {latestPublicEvent?.notes && (
+                    <p className="text-slate-700">
+                      <span className="font-semibold text-[#0B1F3A]">Latest Note:</span> {latestPublicEvent.notes}
+                    </p>
+                  )}
                 </div>
-                <div className="font-mono text-[11px] text-slate-500">
-                  Updated {new Date(trackingResult.updatedAt).toLocaleString()}
+                <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                  Last Updated:{' '}
+                  {new Date(trackingResult.updatedAt).toLocaleString(undefined, {
+                    dateStyle: 'medium',
+                    timeStyle: 'short',
+                  })}
                 </div>
               </div>
 
@@ -653,16 +693,28 @@ export function HeroAndTracking({
 
               {/* 15-Stage NINECARGO Tracking Lifecycle */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between text-xs text-slate-500">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                   <span>15-Stage NINECARGO Tracking Lifecycle</span>
-                  <span className="tabular-nums font-medium text-slate-700">
-                    Stage {currentStageIndex + 1} of {SHIPMENT_STATUSES.length}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-4 tabular-nums">
+                    <span className="inline-flex items-center gap-1.5 text-slate-700">
+                      <span className="w-2 h-2 rounded-xs bg-slate-300 inline-block" /> Completed
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#0B1F3A]">
+                      <span className="w-2 h-2 rounded-xs bg-[#EA580C] inline-block" /> Current Status
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-slate-400">
+                      <span className="w-2 h-2 rounded-xs border border-slate-300 inline-block" /> Upcoming
+                    </span>
+                    <span className="font-medium text-slate-700">
+                      Stage {currentStageIndex + 1} of {SHIPMENT_STATUSES.length}
+                    </span>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                   {SHIPMENT_STATUSES.map((stage, idx) => {
-                    const completed = idx <= currentStageIndex;
                     const isCurrent = idx === currentStageIndex;
+                    const completed = idx < currentStageIndex || (trackingResult.status === 'Delivered' && idx === currentStageIndex);
+                    const stateLabel = isCurrent ? 'Current' : completed ? 'Completed' : 'Upcoming';
                     return (
                       <div
                         key={stage}
@@ -674,8 +726,19 @@ export function HeroAndTracking({
                               : 'bg-white text-slate-400 border-slate-200'
                         }`}
                       >
-                        <div className="font-mono text-[11px] opacity-75 tabular-nums">
-                          {String(idx + 1).padStart(2, '0')}
+                        <div className="flex items-center justify-between gap-1 font-mono text-[10px] tabular-nums">
+                          <span className="opacity-75">{String(idx + 1).padStart(2, '0')}</span>
+                          <span
+                            className={
+                              isCurrent
+                                ? 'text-[#FB923C] font-semibold uppercase'
+                                : completed
+                                  ? 'text-emerald-700 font-semibold uppercase'
+                                  : 'text-slate-400 uppercase'
+                            }
+                          >
+                            {stateLabel}
+                          </span>
                         </div>
                         <div className="font-medium mt-0.5 leading-snug">{stage}</div>
                       </div>
@@ -684,44 +747,41 @@ export function HeroAndTracking({
                 </div>
               </div>
 
-              {/* Timestamped Facility Scan Log */}
+              {/* Newest-First Public Tracking Timeline */}
               <div className="space-y-3">
-                <h3 className="text-sm font-display font-semibold text-[#0B1F3A]">
-                  Facility Scan & Chain-of-Custody History
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-display font-semibold text-[#0B1F3A]">
+                    Chronological Tracking Timeline
+                  </h3>
+                  <span className="text-xs text-slate-500">Newest updates first</span>
+                </div>
                 <div className="overflow-x-auto border border-slate-200 rounded-md">
                   <table className="w-full text-left text-sm">
                     <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
                       <tr>
-                        <th className="py-2.5 px-4 font-semibold">Timestamp</th>
-                        <th className="py-2.5 px-4 font-semibold">Stage</th>
-                        <th className="py-2.5 px-4 font-semibold">Facility Code</th>
-                        <th className="py-2.5 px-4 font-semibold">Location & Scan Method</th>
-                        <th className="py-2.5 px-4 font-semibold">Notes</th>
+                        <th className="py-2.5 px-4 font-semibold">Date & Time</th>
+                        <th className="py-2.5 px-4 font-semibold">Status</th>
+                        <th className="py-2.5 px-4 font-semibold">Location</th>
+                        <th className="py-2.5 px-4 font-semibold">Public Update Note</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {[...trackingResult.events].reverse().map((ev) => (
+                      {publicTimelineEvents.map((ev) => (
                         <tr key={ev.id} className="hover:bg-slate-50/70">
                           <td className="py-2.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
                             {new Date(ev.timestamp).toLocaleString(undefined, {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: '2-digit',
-                              minute: '2-digit',
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
                             })}
                           </td>
                           <td className="py-2.5 px-4 font-medium text-slate-900 whitespace-nowrap">
                             {ev.status}
                           </td>
-                          <td className="py-2.5 px-4 font-mono text-xs font-semibold text-[#1D4ED8] whitespace-nowrap">
-                            {ev.facilityCode || 'SYS'}
-                          </td>
                           <td className="py-2.5 px-4 text-xs text-slate-700">
                             <div>{ev.location}</div>
-                            <div className="text-slate-500">
-                              {ev.scanMethod || 'Barcode Scan'} · {ev.handler}
-                            </div>
+                            {ev.facilityCode && (
+                              <div className="font-mono text-[11px] text-[#1D4ED8]">{ev.facilityCode}</div>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 text-xs text-slate-600">{ev.notes}</td>
                         </tr>
