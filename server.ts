@@ -96,6 +96,7 @@ import {
   getComplianceRuleRepo,
   getDriverAssignmentsRepo,
   getInvoiceByIdRepo,
+  getUserByEmailRepo,
   getUserByIdRepo,
   initSecurityPersistenceHooks,
   listAddressesRepo,
@@ -664,20 +665,8 @@ app.post('/api/auth/password-reset/confirm', requirePersistenceAvailable, rateLi
   res.json({ ok: true, message: 'Password updated. You may now sign in.' });
 }));
 
-app.post('/api/auth/demo-customer', requirePersistenceAvailable, rateLimit('auth_demo', 20, 60_000), (req, res) => {
-  if (process.env.NODE_ENV === 'production' || isSupabaseConfigured()) {
-    res.status(403).json({ error: 'Demo customer accounts are disabled in production and Supabase mode.' });
-    return;
-  }
-  const mode = req.body?.mode === 'business' ? 'business' : 'individual';
-  const targetId = mode === 'business' ? 'usr_demo_business' : 'usr_demo_customer';
-  const user = store.getState().users.find((u) => u.id === targetId && u.role === 'customer');
-  if (!user) {
-    res.status(404).json({ error: 'Demo customer account is unavailable.' });
-    return;
-  }
-  const token = signAuthToken({ sub: user.id, email: user.email, role: user.role });
-  res.json({ token, user: store.toPublicUser(user), demoSession: true });
+app.post('/api/auth/demo-customer', requirePersistenceAvailable, rateLimit('auth_demo', 20, 60_000), (_req, res) => {
+  res.status(403).json({ error: 'Demo accounts have been removed. Please sign in or create an account.' });
 });
 
 app.get('/api/auth/me', requirePersistenceAvailable, requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
@@ -760,10 +749,11 @@ app.get('/api/shipments', requirePersistenceAvailable, requireAuth, asyncHandler
 
 async function createShipmentFromPayload(
   body: Record<string, unknown>,
-  user: PublicUserProfile,
+  actorUser: PublicUserProfile,
   ip: string,
-  options?: { idempotencyKey?: string; skipTermsCheck?: boolean }
+  options?: { idempotencyKey?: string; skipTermsCheck?: boolean; ownerUser?: PublicUserProfile }
 ): Promise<{ shipment?: ShipmentRecord; duplicate?: boolean; error?: string }> {
+  const user = options?.ownerUser || actorUser;
   const rawIdempotencyKey =
     sanitizeText(options?.idempotencyKey || body.idempotencyKey, 120) || undefined;
 
@@ -794,11 +784,11 @@ async function createShipmentFromPayload(
   const recipientCountry = sanitizeText(body.recipientCountry, 4).toUpperCase() || 'US';
   const senderCity = sanitizeText(body.senderCity, 80);
   const recipientCity = sanitizeText(body.recipientCity, 80);
-  const senderName = sanitizeText(body.senderName, 100) || user.fullName;
+  const senderName = sanitizeText(body.senderName, 100) || (options?.ownerUser ? '' : user.fullName);
   const recipientName = sanitizeText(body.recipientName, 100);
   const senderAddress = sanitizeText(body.senderAddress, 180);
   const recipientAddress = sanitizeText(body.recipientAddress, 180);
-  const senderPhone = sanitizeText(body.senderPhone, 40) || user.phone || '';
+  const senderPhone = sanitizeText(body.senderPhone, 40) || (options?.ownerUser ? '' : user.phone || '');
   const recipientPhone = sanitizeText(body.recipientPhone, 40);
   const senderEmail = sanitizeText(body.senderEmail, 160).toLowerCase() || user.email;
   const recipientEmail = sanitizeText(body.recipientEmail, 160).toLowerCase();
@@ -813,8 +803,11 @@ async function createShipmentFromPayload(
   const packageCategory = (sanitizeText(body.packageCategory, 80) ||
     'E-commerce Retail Goods') as PackageCategory;
 
-  if (!senderCity || !recipientCity || !recipientName || !recipientAddress || !description) {
-    return { error: 'Sender city, recipient name/address/city, and goods description are required.' };
+  if (!senderName || !senderAddress || !senderCity || !recipientName || !recipientAddress || !recipientCity || !description) {
+    return {
+      error:
+        'Sender name, street address, and city, recipient name, delivery address, and city, plus package description are required.',
+    };
   }
   if (!isValidPhone(senderPhone) || !isValidPhone(recipientPhone)) {
     return { error: 'Valid international sender and recipient contact phone numbers are required.' };
@@ -829,11 +822,39 @@ async function createShipmentFromPayload(
     return { error: 'Postal code format is invalid.' };
   }
 
-  const weightKg = sanitizePositiveNumber(body.weightKg, 5, 25000);
-  const lengthCm = sanitizePositiveNumber(body.lengthCm, 30, 1500);
-  const widthCm = sanitizePositiveNumber(body.widthCm, 25, 1500);
-  const heightCm = sanitizePositiveNumber(body.heightCm, 20, 1500);
-  const declaredValueUsd = sanitizePositiveNumber(body.declaredValueUsd, 100, 10_000_000);
+  const parsedWeight = Number(body.weightKg);
+  if (!Number.isFinite(parsedWeight) || parsedWeight <= 0 || parsedWeight > 25000) {
+    return { error: 'Package weight (kg) must be greater than 0 and up to 25,000 kg.' };
+  }
+  const weightKg = Number(parsedWeight.toFixed(2));
+
+  const parseDimension = (raw: unknown, fallback: number, label: string): { value?: number; error?: string } => {
+    if (raw === undefined || raw === null || raw === '') return { value: fallback };
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0 || n > 1500) {
+      return { error: `${label} must be greater than 0 and up to 1,500 cm.` };
+    }
+    return { value: Number(n.toFixed(2)) };
+  };
+  const lenRes = parseDimension(body.lengthCm, 30, 'Package length (cm)');
+  const widRes = parseDimension(body.widthCm, 25, 'Package width (cm)');
+  const heiRes = parseDimension(body.heightCm, 20, 'Package height (cm)');
+  if (lenRes.error || widRes.error || heiRes.error) {
+    return { error: lenRes.error || widRes.error || heiRes.error };
+  }
+  const lengthCm = lenRes.value!;
+  const widthCm = widRes.value!;
+  const heightCm = heiRes.value!;
+
+  let declaredValueUsd = 100;
+  if (body.declaredValueUsd !== undefined && body.declaredValueUsd !== null && body.declaredValueUsd !== '') {
+    const parsedVal = Number(body.declaredValueUsd);
+    if (!Number.isFinite(parsedVal) || parsedVal < 0 || parsedVal > 10_000_000) {
+      return { error: 'Declared value must be a valid non-negative amount.' };
+    }
+    declaredValueUsd = Number(parsedVal.toFixed(2));
+  }
+
   const quantity = Math.max(1, Math.round(sanitizePositiveNumber(body.quantity, 1, 10000)));
   const incoterms = (['DAP', 'DDP', 'EXW', 'FOB', 'CIF'].includes(String(body.incoterms))
     ? String(body.incoterms)
@@ -897,12 +918,12 @@ async function createShipmentFromPayload(
     customerId: user.id,
     customerEmail: user.email,
     senderName,
-    senderCompany: sanitizeText(body.senderCompany, 120) || user.companyName,
+    senderCompany: sanitizeText(body.senderCompany, 120) || (options?.ownerUser ? undefined : user.companyName),
     senderEmail,
     senderPostalCode: senderPostalCode || undefined,
     senderCity,
     senderCountry,
-    senderAddress: senderAddress || `${senderCity} Dispatch Address`,
+    senderAddress,
     senderPhone,
     recipientName,
     recipientCompany: sanitizeText(body.recipientCompany, 120),
@@ -960,9 +981,9 @@ async function createShipmentFromPayload(
         scanMethod: 'System Event',
         timestamp: nowIso,
         notes: `Order ${orderReference} & barcode ${trackingNumber} created (${quote.serviceName}, HS ${hsCode}).`,
-        handler: user.fullName || 'Customer Portal',
-        staffId: user.id,
-        operatorRole: 'customer',
+        handler: actorUser.fullName || 'NINECARGO Portal',
+        staffId: actorUser.id,
+        operatorRole: actorUser.role,
       },
       ...(shouldSchedulePickup
         ? [
@@ -990,8 +1011,8 @@ async function createShipmentFromPayload(
     shipmentId,
     trackingNumber,
     customerId: user.id,
-    customerName: user.companyName || user.fullName,
-    customerEmail: user.email,
+    customerName: sanitizeText(body.senderCompany, 120) || senderName || user.fullName,
+    customerEmail: senderEmail || user.email,
     amountUsd: quote.totalUsd,
     currency: quote.currency,
     breakdown: {
@@ -1057,9 +1078,9 @@ async function createShipmentFromPayload(
   });
 
   await addAuditLogRepo({
-    actorId: user.id,
-    actorEmail: user.email,
-    actorRole: user.role,
+    actorId: actorUser.id,
+    actorEmail: actorUser.email,
+    actorRole: actorUser.role,
     action: 'SHIPMENT_CREATED',
     target: trackingNumber,
     details: `${orderReference} · ${quote.serviceName} · ${quote.chargeableWeightKg} kg · ${quote.currency} ${quote.totalUsd}`,
@@ -1068,6 +1089,52 @@ async function createShipmentFromPayload(
 
   return { shipment };
 }
+
+app.post(
+  '/api/admin/shipments',
+  requirePersistenceAvailable,
+  requireAuth,
+  requireRoles(['super_admin', 'operations_admin', 'warehouse_staff']),
+  rateLimit('admin_create_shipment', 40, 60_000),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const actorUser = await getUserByIdRepo(req.authUser!.sub);
+    if (!actorUser) {
+      res.status(404).json({ error: 'Staff account not found.' });
+      return;
+    }
+
+    let ownerUser: PublicUserProfile = actorUser;
+    const requestedCustomerId = sanitizeText(req.body?.customerId, 80);
+    const senderEmail = sanitizeText(req.body?.senderEmail, 160).toLowerCase();
+
+    if (requestedCustomerId) {
+      const target = await getUserByIdRepo(requestedCustomerId);
+      if (target) ownerUser = target;
+    } else if (senderEmail && isValidEmail(senderEmail)) {
+      const matched = await getUserByEmailRepo(senderEmail);
+      if (matched && matched.role === 'customer') {
+        ownerUser = matched;
+      }
+    }
+
+    const idempotencyKey = sanitizeText(req.header('Idempotency-Key') || req.body?.idempotencyKey, 120) || undefined;
+    const result = await createShipmentFromPayload(req.body || {}, actorUser, req.ip || 'unknown', {
+      idempotencyKey,
+      skipTermsCheck: true,
+      ownerUser,
+    });
+    if (result.error || !result.shipment) {
+      res.status(400).json({ error: result.error || 'Unable to create shipment.' });
+      return;
+    }
+    const dataSource = result.shipment.dataSource || (getSupabaseAdminClient() ? 'supabase_postgresql' : 'local_demo_store');
+    if (result.duplicate) {
+      res.status(200).json({ shipment: result.shipment, dataSource, idempotentReplay: true });
+      return;
+    }
+    res.status(201).json({ shipment: result.shipment, dataSource });
+  })
+);
 
 app.post('/api/shipments', requirePersistenceAvailable, requireAuth, rateLimit('create_shipment', 30, 60_000), asyncHandler(async (req: AuthenticatedRequest, res) => {
   const user = await getUserByIdRepo(req.authUser!.sub);

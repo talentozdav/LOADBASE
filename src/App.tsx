@@ -55,11 +55,13 @@ export default function App() {
   const staffRoute = staffPaths.includes(pathname);
   const customerRoute = customerPaths.includes(pathname) || /^\/account\/shipments\/[^/]+$/.test(pathname);
   const authRoute = ['/login', '/register', '/forgot-password', '/reset-password', '/verify-email'].includes(pathname);
+  const trackMatch = pathname.match(/^\/track\/([^/]+)$/);
+  const initialTrackingCode = trackMatch ? decodeURIComponent(trackMatch[1]) : undefined;
   const knownPublicRoute = [
     '/', '/about', '/services', '/services/international-shipping',
     '/services/domestic-shipping', '/services/express-delivery',
     '/shipping-rates', '/track', '/contact', '/faq', '/terms', '/privacy',
-  ].includes(pathname) || /^\/track\/[^/]+$/.test(pathname);
+  ].includes(pathname) || Boolean(trackMatch);
   const knownRoute = knownPublicRoute || authRoute || adminRoute || staffRoute || customerRoute;
   const isAdminUser = !!user && (user.role === 'super_admin' || user.role === 'operations_admin');
 
@@ -117,6 +119,28 @@ export default function App() {
       el.scrollIntoView({ behavior: 'smooth' });
     }
   };
+
+  useEffect(() => {
+    if (activeView !== 'public' || pathname === '/') return;
+    if (pathname === '/terms') {
+      setLegalModal('terms');
+      return;
+    }
+    if (pathname === '/privacy') {
+      setLegalModal('privacy');
+      return;
+    }
+    const targetId =
+      pathname.startsWith('/track') ? 'track'
+      : pathname === '/shipping-rates' ? 'calculator'
+      : pathname.startsWith('/services') || pathname === '/about' ? 'services'
+      : pathname === '/faq' ? 'faq'
+      : pathname === '/contact' ? 'contact'
+      : null;
+    if (!targetId) return;
+    const timer = window.setTimeout(() => scrollToSection(targetId), 80);
+    return () => window.clearTimeout(timer);
+  }, [pathname, activeView]);
 
   const handleQuickQuoteSubmit = (payload: QuickQuoteTransfer) => {
     setTransferQuote({ ...payload });
@@ -235,6 +259,7 @@ export default function App() {
           <HeroAndTracking
             countries={countries}
             facilities={facilities}
+            initialTrackingCode={initialTrackingCode}
             onQuickQuoteSubmit={handleQuickQuoteSubmit}
             onStartShipAction={handleStartShipAction}
           />
@@ -250,35 +275,9 @@ export default function App() {
               setAuthInitialMode('register_business');
               setAuthModalOpen(true);
             }}
+            onStartShipAction={handleStartShipAction}
             onOpenLegalModal={(doc) => setLegalModal(doc)}
           />
-          {pathname !== '/' && (
-            <section className="mx-auto my-10 max-w-5xl px-6 py-8 border-t border-slate-200">
-              <p className="text-xs font-semibold uppercase tracking-widest text-[#EA580C]">NINECARGO</p>
-              <h1 className="mt-2 text-2xl font-bold text-[#0B1F3A]">
-                {pathname.startsWith('/track') ? 'Shipment Tracking'
-                  : pathname.startsWith('/services') ? 'Courier Services'
-                  : pathname === '/shipping-rates' ? 'Shipping Rates'
-                  : pathname === '/about' ? 'About NINECARGO'
-                  : pathname === '/contact' ? 'Contact NINECARGO'
-                  : pathname === '/faq' ? 'Frequently Asked Questions'
-                  : pathname === '/terms' ? 'Terms & Conditions'
-                  : pathname === '/privacy' ? 'Privacy Policy'
-                  : 'NINECARGO'}
-              </h1>
-              <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-600">
-                {pathname.startsWith('/track') ? 'Use the shipment tracking form above to look up the latest available shipment status.'
-                  : pathname.startsWith('/services') ? 'Explore our shipping options, international corridors, and logistics services in the services section above.'
-                  : pathname === '/shipping-rates' ? 'Use the shipping calculator above to estimate a shipment quote based on your route and package details.'
-                  : pathname === '/about' ? 'NINECARGO provides international courier and parcel logistics services with shipment visibility from collection through delivery.'
-                  : pathname === '/contact' ? 'For shipment assistance, use the support and contact options available in the page above.'
-                  : pathname === '/faq' ? 'For common shipping questions, review the service information and shipment guidance on this page.'
-                  : pathname === '/terms' ? 'Terms governing shipment acceptance, carriage, customs declarations, and delivery are available in the legal information dialog.'
-                  : pathname === '/privacy' ? 'Our privacy information explains how shipment and account data is handled. Open the privacy policy from the page footer controls.'
-                  : ''}
-              </p>
-            </section>
-          )}
         </main>
       )}
 
@@ -289,14 +288,25 @@ export default function App() {
           prefilledBooking={pendingBooking}
           onClearPrefill={() => setPendingBooking(null)}
           onUserUpdated={setUser}
-          onBackToPublic={() => setActiveView('public')}
+          onBackToPublic={() => {
+            setActiveView('public');
+            navigateToPath('/');
+          }}
+          onLogout={handleLogout}
         />
       )}
 
       {activeView === 'admin' && user && STAFF_ROLES.has(user.role) && (
         <AdminDashboard
           user={user}
-          onBackToPublic={() => setActiveView('public')}
+          countries={countries}
+          activePath={pathname}
+          onNavigatePath={(path) => navigateToPath(path)}
+          onBackToPublic={() => {
+            setActiveView('public');
+            navigateToPath('/');
+          }}
+          onLogout={handleLogout}
         />
       )}
 

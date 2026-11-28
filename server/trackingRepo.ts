@@ -248,12 +248,6 @@ export async function findShipmentByTrackingOrPayload(rawCode: string): Promise<
       };
     }
 
-    if (process.env.NODE_ENV !== 'production') {
-      const local = store.getState().shipments.find((s) => s.trackingNumber.toUpperCase() === lookupTracking);
-      if (local && local.isDemoShipment) {
-        return { shipment: { ...local, dataSource: 'local_demo_store' }, dataSource: 'local_demo_store' };
-      }
-    }
     return { shipment: null, dataSource: 'supabase_postgresql' };
   }
 

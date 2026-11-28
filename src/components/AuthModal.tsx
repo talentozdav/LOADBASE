@@ -136,24 +136,6 @@ export function AuthModal({
     }
   };
 
-  const handleDemoLogin = async (mode: 'individual' | 'business') => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiRequest<{ token: string; user: PublicUserProfile }>('/api/auth/demo-customer', {
-        method: 'POST',
-        body: JSON.stringify({ mode }),
-      });
-      setAuthToken(res.token);
-      onAuthenticated(res.user);
-      onClose();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Demo sign-in unavailable.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleRequestReset = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
@@ -324,32 +306,6 @@ export function AuthModal({
                   {loading ? 'Signing in...' : 'Sign In'}
                 </button>
               </form>
-
-              {adminStatus.demoAccountsEnabled !== false && (
-                <div className="pt-4 border-t border-slate-200 space-y-2">
-                  <p className="text-xs font-medium text-slate-500">
-                    Preview Customer Portal with Demonstration Accounts:
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => handleDemoLogin('individual')}
-                      className="py-2 px-3 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-800 cursor-pointer"
-                    >
-                      Demo Individual
-                    </button>
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => handleDemoLogin('business')}
-                      className="py-2 px-3 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-800 cursor-pointer"
-                    >
-                      Demo Business (14% Off)
-                    </button>
-                  </div>
-                </div>
-              )}
             </>
           )}
 

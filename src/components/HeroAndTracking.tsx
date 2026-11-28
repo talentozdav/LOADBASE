@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Calculator,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   MapPin,
   Package,
   QrCode,
@@ -54,8 +56,6 @@ interface PublicTrackingResult {
     incoterms: string;
   };
   carrierIntegrationMode: string;
-  isDemoShipment?: boolean;
-  dataSource?: 'supabase_postgresql' | 'local_demo_store';
   driverGps?: {
     lat: number;
     lng: number;
@@ -79,16 +79,10 @@ interface PublicTrackingResult {
 interface HeroAndTrackingProps {
   countries: CountryInfo[];
   facilities: FacilityRecord[];
+  initialTrackingCode?: string;
   onQuickQuoteSubmit: (payload: QuickQuoteTransfer) => void;
   onStartShipAction: () => void;
 }
-
-const DEMO_TRACKING_SAMPLES = [
-  { code: 'LBZ-EUUS-849201', label: 'Frankfurt → New York (Customs)' },
-  { code: 'LBZ-USEU-731044', label: 'Boston → Amsterdam (Out for Delivery)' },
-  { code: 'LBZ-EUCA-519820', label: 'Paris → Toronto (In Transit)' },
-  { code: 'LBZ-GBUS-304912', label: 'London → Chicago (Delivered)' },
-];
 
 const EXTENDED_STATUS_STAGE_MAP: Partial<Record<ShipmentStatus, number>> = {
   'Order Created': 0,
@@ -121,23 +115,21 @@ function resolveLifecycleStageIndex(status: ShipmentStatus): number {
 export function HeroAndTracking({
   countries,
   facilities,
+  initialTrackingCode,
   onQuickQuoteSubmit,
   onStartShipAction,
 }: HeroAndTrackingProps) {
-  const [heroTab, setHeroTab] = useState<'track' | 'ship' | 'quote'>('track');
-  const [originCountry, setOriginCountry] = useState('DE');
-  const [destinationCountry, setDestinationCountry] = useState('US');
-  const [packageCategory, setPackageCategory] = useState<PackageCategory>('E-commerce Retail Goods');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
-  const [trackingInput, setTrackingInput] = useState('LBZ-USEU-731044');
+  const [trackingInput, setTrackingInput] = useState(initialTrackingCode || '');
   const [trackingResult, setTrackingResult] = useState<PublicTrackingResult | null>(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
   const [trackingError, setTrackingError] = useState<string | null>(null);
+  const [copiedTracking, setCopiedTracking] = useState(false);
 
   const [facilityFilter, setFacilityFilter] = useState<string>('All');
 
-  const runTrackingLookup = async (codeOverride?: string) => {
+  const runTrackingLookup = async (codeOverride?: string, scroll = true) => {
     const code = (codeOverride ?? trackingInput).trim().toUpperCase();
     if (!code) {
       setTrackingError('Please enter a tracking number.');
@@ -149,13 +141,32 @@ export function HeroAndTracking({
     try {
       const data = await apiRequest<PublicTrackingResult>(`/api/track/${encodeURIComponent(code)}`);
       setTrackingResult(data);
-      const trackEl = document.getElementById('track');
-      if (trackEl) trackEl.scrollIntoView({ behavior: 'smooth' });
+      if (scroll) {
+        const trackEl = document.getElementById('track');
+        if (trackEl) trackEl.scrollIntoView({ behavior: 'smooth' });
+      }
     } catch (err: unknown) {
       setTrackingResult(null);
-      setTrackingError(err instanceof Error ? err.message : 'Unable to locate parcel.');
+      setTrackingError(err instanceof Error ? err.message : 'Unable to locate shipment for this tracking number.');
     } finally {
       setTrackingLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (initialTrackingCode && initialTrackingCode.trim()) {
+      runTrackingLookup(initialTrackingCode, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTrackingCode]);
+
+  const handleCopyTracking = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedTracking(true);
+      setTimeout(() => setCopiedTracking(false), 2000);
+    } catch {
+      // Clipboard API unavailable
     }
   };
 
@@ -170,219 +181,101 @@ export function HeroAndTracking({
   const visibleFacilities =
     facilityFilter === 'All' ? facilities : facilities.filter((f) => f.type === facilityFilter);
 
+  const scrollToSection = (id: string) => {
+    const el = document.getElementById(id);
+    if (el) el.scrollIntoView({ behavior: 'smooth' });
+  };
+
   return (
     <>
-      {/* HERO SECTION: 3 CORE COURIER ACTIONS */}
+      {/* HERO SECTION */}
       <section className="relative bg-[#0B1F3A] text-white overflow-hidden">
         <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
-            {/* Left: Headline + 3-Action Courier Command Module */}
+            {/* Left: Clear Explanation & High-Contrast Actions */}
             <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
               <div className="space-y-4">
-                <p className="text-xs font-medium tracking-wider text-slate-300 uppercase">
-                  NINECARGO International Courier · Europe ↔ United States & Canada · ninecargo.com
+                <p className="text-xs font-medium text-slate-300">
+                  NINECARGO International Courier · Europe ↔ United States & Canada
                 </p>
                 <h1
                   className="font-display font-bold tracking-tight text-white leading-[1.08] max-w-2xl"
                   style={{ fontSize: 'clamp(2.25rem, 4vw, 3.35rem)', textWrap: 'balance' }}
                 >
-                  Delivering Beyond Borders.
+                  Ship Worldwide. Track Every Step.
                 </h1>
                 <p className="text-base text-slate-200 leading-relaxed max-w-xl">
-                  Independent international courier network operating across Europe, the United States, and Canada — with proprietary collection, hub sorting, customs clearance, barcode telemetry, and final-mile delivery.
+                  NINECARGO handles international parcel pickup, customs clearance, air and ocean linehaul, and door-to-door delivery between Europe, the United States, and Canada.
                 </p>
               </div>
 
-              {/* 3-Action Courier Command Box */}
-              <div className="bg-white text-slate-900 rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-                <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50 text-xs sm:text-sm font-semibold">
+              {/* Primary CTA Buttons */}
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={onStartShipAction}
+                  className="inline-flex items-center justify-center gap-2 px-6 py-3.5 text-sm font-bold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Send className="w-4 h-4 shrink-0" />
+                  <span>SEND A SHIPMENT</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('track')}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-bold text-[#0B1F3A] bg-white hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Search className="w-4 h-4 shrink-0" />
+                  <span>TRACK YOUR SHIPMENT</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onQuickQuoteSubmit({
+                      originCountry: countries[0]?.code || 'DE',
+                      destinationCountry: 'US',
+                      packageCategory: 'E-commerce Retail Goods',
+                    });
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-bold text-white border border-white/35 hover:bg-white/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Calculator className="w-4 h-4 shrink-0" />
+                  <span>GET A QUOTE</span>
+                </button>
+              </div>
+
+              {/* Direct Quick Tracking Form */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  runTrackingLookup();
+                }}
+                className="bg-white text-slate-900 rounded-lg border border-slate-200 p-4 sm:p-5 space-y-2.5"
+              >
+                <label htmlFor="hero-track-input" className="block text-xs font-semibold text-[#0B1F3A]">
+                  Quick Shipment Lookup
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <div className="relative flex-1">
+                    <QrCode className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="hero-track-input"
+                      type="text"
+                      value={trackingInput}
+                      onChange={(e) => setTrackingInput(e.target.value)}
+                      placeholder="Enter tracking number (e.g. LBZ-...)"
+                      className="w-full h-12 pl-10 pr-4 text-sm font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
+                    />
+                  </div>
                   <button
-                    type="button"
-                    onClick={() => setHeroTab('track')}
-                    className={`py-3.5 px-3 flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-                      heroTab === 'track'
-                        ? 'bg-white text-[#0B1F3A] border-b-2 border-[#EA580C]'
-                        : 'text-slate-600 hover:text-[#0B1F3A]'
-                    }`}
+                    type="submit"
+                    disabled={trackingLoading}
+                    className="h-12 px-6 inline-flex items-center justify-center gap-2 text-sm font-bold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
                   >
-                    <Search className="w-4 h-4 text-[#EA580C] shrink-0" />
-                    <span className="whitespace-nowrap">Track a Package</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHeroTab('ship')}
-                    className={`py-3.5 px-3 flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-                      heroTab === 'ship'
-                        ? 'bg-white text-[#0B1F3A] border-b-2 border-[#EA580C]'
-                        : 'text-slate-600 hover:text-[#0B1F3A]'
-                    }`}
-                  >
-                    <Send className="w-4 h-4 text-[#EA580C] shrink-0" />
-                    <span className="whitespace-nowrap">Ship a Package</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHeroTab('quote')}
-                    className={`py-3.5 px-3 flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-                      heroTab === 'quote'
-                        ? 'bg-white text-[#0B1F3A] border-b-2 border-[#EA580C]'
-                        : 'text-slate-600 hover:text-[#0B1F3A]'
-                    }`}
-                  >
-                    <Calculator className="w-4 h-4 text-[#EA580C] shrink-0" />
-                    <span className="whitespace-nowrap">Calculate Rates</span>
+                    <span>{trackingLoading ? 'Searching...' : 'Track Shipment'}</span>
+                    <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
-
-                {/* Action 1: Prominent Tracking Bar */}
-                {heroTab === 'track' && (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      runTrackingLookup();
-                    }}
-                    className="p-5 sm:p-6 space-y-4"
-                  >
-                    <div className="flex flex-col sm:flex-row gap-2.5">
-                      <div className="relative flex-1">
-                        <QrCode className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          value={trackingInput}
-                          onChange={(e) => setTrackingInput(e.target.value)}
-                          placeholder="Enter your tracking number (e.g. LBZ-USEU-731044)"
-                          aria-label="Track a package by tracking number"
-                          className="w-full h-12 pl-10 pr-4 text-sm font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
-                        />
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={trackingLoading}
-                        className="h-12 px-6 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-                      >
-                        {trackingLoading ? 'Tracking...' : 'Track'}
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="text-slate-500 font-medium">Sample tracking numbers:</span>
-                      {DEMO_TRACKING_SAMPLES.map((s) => (
-                        <button
-                          key={s.code}
-                          type="button"
-                          onClick={() => runTrackingLookup(s.code)}
-                          className="px-2.5 py-1 rounded border border-slate-200 bg-slate-50 hover:border-[#0B1F3A] font-mono text-[#0B1F3A] cursor-pointer"
-                        >
-                          {s.code}
-                        </button>
-                      ))}
-                    </div>
-                  </form>
-                )}
-
-                {/* Action 2: Ship a Package */}
-                {heroTab === 'ship' && (
-                  <div className="p-5 sm:p-6 space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                      <div className="space-y-1">
-                        <h2 className="text-base font-display font-bold text-[#0B1F3A]">
-                          Create Label, Schedule Courier Collection & Clear Customs
-                        </h2>
-                        <p className="text-xs text-slate-600">
-                          Generate a machine-readable barcode & QR label, schedule doorstep pickup, and download Commercial Invoice & CN23 PDFs.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={onStartShipAction}
-                        className="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <span>Create Shipment</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Action 3: Calculate Shipping Rates */}
-                {heroTab === 'quote' && (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      onQuickQuoteSubmit({ originCountry, destinationCountry, packageCategory });
-                    }}
-                    className="p-5 sm:p-6 space-y-4"
-                  >
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label htmlFor="hero-origin" className="block text-xs font-medium text-slate-600 mb-1">
-                          Origin Country
-                        </label>
-                        <select
-                          id="hero-origin"
-                          value={originCountry}
-                          onChange={(e) => setOriginCountry(e.target.value)}
-                          className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-300 rounded-md text-slate-900"
-                        >
-                          {countries.map((c) => (
-                            <option key={c.code} value={c.code}>
-                              {c.name} ({c.code})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label htmlFor="hero-dest" className="block text-xs font-medium text-slate-600 mb-1">
-                          Destination Country
-                        </label>
-                        <select
-                          id="hero-dest"
-                          value={destinationCountry}
-                          onChange={(e) => setDestinationCountry(e.target.value)}
-                          className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-300 rounded-md text-slate-900"
-                        >
-                          {countries.map((c) => (
-                            <option key={c.code} value={c.code}>
-                              {c.name} ({c.code})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label htmlFor="hero-pkg" className="block text-xs font-medium text-slate-600 mb-1">
-                          Package Category
-                        </label>
-                        <select
-                          id="hero-pkg"
-                          value={packageCategory}
-                          onChange={(e) => setPackageCategory(e.target.value as PackageCategory)}
-                          className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-300 rounded-md text-slate-900"
-                        >
-                          <option value="Documents & Parcels">Documents & Parcels</option>
-                          <option value="E-commerce Retail Goods">E-commerce Retail Goods</option>
-                          <option value="Industrial Machinery & Parts">Industrial Machinery & Parts</option>
-                          <option value="Electronics (Non-Hazmat)">Electronics (Non-Hazmat)</option>
-                          <option value="Apparel & Textiles">Apparel & Textiles</option>
-                          <option value="Medical & Laboratory Supplies">Medical & Laboratory Supplies</option>
-                          <option value="Commercial Bulk Pallets">Commercial Bulk Pallets</option>
-                        </select>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-xs text-slate-500">
-                        Compares Express Air, Standard Courier, Air & Sea options.
-                      </span>
-                      <button
-                        type="submit"
-                        className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <span>Calculate Rates</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </form>
-                )}
-              </div>
+              </form>
             </div>
 
             {/* Right Visual 16:9 */}
@@ -406,48 +299,53 @@ export function HeroAndTracking({
                 <div className="absolute bottom-4 left-4 right-4">
                   <p className="text-xs text-slate-200 font-medium">Primary Sorting Hubs</p>
                   <p className="text-sm font-semibold text-white">
-                    FRA-HUB-01 · AMS-IDC-01 · LHR-CUST-01 · JFK-IDC-02 · YYZ-HUB-01
+                    Frankfurt · Amsterdam · London · New York · Toronto
                   </p>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* 4-Column Network Strip */}
-          <div className="mt-10 pt-7 border-t border-white/15 grid grid-cols-2 lg:grid-cols-4 gap-6">
+          {/* How Sending & Tracking Works (3 Clear Steps) */}
+          <div className="mt-10 pt-7 border-t border-white/15 grid grid-cols-1 md:grid-cols-3 gap-6">
             <div>
-              <p className="text-2xl font-display font-bold tabular-nums text-white">15 Stages</p>
-              <p className="text-xs text-slate-300 mt-1">Booking → Collection → Hub Sort → Customs → Final Mile</p>
+              <p className="text-xs font-mono text-[#FB923C] font-semibold">01. Quote & Book</p>
+              <p className="text-sm font-semibold text-white mt-1">Compare services and get a tracking ID</p>
+              <p className="text-xs text-slate-300 mt-1">
+                Enter package weight and destination to receive transparent rates and generate your barcode waybill.
+              </p>
             </div>
             <div>
-              <p className="text-2xl font-display font-bold tabular-nums text-white">{facilities.length} Facilities</p>
-              <p className="text-xs text-slate-300 mt-1">Coded Hubs, Depots, Customs & Collection Centres</p>
+              <p className="text-xs font-mono text-[#FB923C] font-semibold">02. Pickup & Customs</p>
+              <p className="text-sm font-semibold text-white mt-1">Door collection and customs clearance</p>
+              <p className="text-xs text-slate-300 mt-1">
+                Schedule a courier pickup or drop off at a NINECARGO hub with Commercial Invoice and CN23 documents ready.
+              </p>
             </div>
             <div>
-              <p className="text-2xl font-display font-bold tabular-nums text-white">QR & Barcode</p>
-              <p className="text-xs text-slate-300 mt-1">Machine-Readable Waybill & Staff Scan Audit</p>
-            </div>
-            <div>
-              <p className="text-2xl font-display font-bold tabular-nums text-white">EU ↔ US / CA</p>
-              <p className="text-xs text-slate-300 mt-1">Priority Transatlantic Parcel & Freight Corridors</p>
+              <p className="text-xs font-mono text-[#FB923C] font-semibold">03. Live Tracking</p>
+              <p className="text-sm font-semibold text-white mt-1">15 checkpoints through delivery</p>
+              <p className="text-xs text-slate-300 mt-1">
+                Track every facility scan, customs release, and final-mile delivery confirmation in real time.
+              </p>
             </div>
           </div>
         </div>
       </section>
 
-      {/* LIVE TRACKING & BARCODE INSPECTION SECTION */}
+      {/* LIVE TRACKING SECTION */}
       <section id="track" className="bg-slate-50 border-b border-slate-200 py-14 lg:py-16">
         <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
             <div className="space-y-2 max-w-2xl">
               <p className="text-xs font-semibold uppercase tracking-wider text-[#1D4ED8]">
-                Parcel Visibility & Barcode Telemetry
+                Shipment Tracking
               </p>
               <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight text-[#0B1F3A]">
-                Track a Package Through Every Courier Checkpoint
+                Track Your Shipment
               </h2>
               <p className="text-sm sm:text-base text-slate-600">
-                View facility scan codes, customs clearance progress, driver assignments, and scannable barcode details.
+                Enter your NINECARGO tracking number to check current location, transit milestones, customs updates, and proof of delivery.
               </p>
             </div>
 
@@ -464,39 +362,19 @@ export function HeroAndTracking({
                   type="text"
                   value={trackingInput}
                   onChange={(e) => setTrackingInput(e.target.value)}
-                  placeholder="Enter your tracking number."
-                  aria-label="Enter your tracking number"
+                  placeholder="Enter tracking number (e.g. LBZ-...)"
+                  aria-label="Enter tracking number"
                   className="w-full h-11 pl-10 pr-4 text-sm font-mono bg-white border border-slate-300 rounded-md text-slate-900"
                 />
               </div>
               <button
                 type="submit"
                 disabled={trackingLoading}
-                className="h-11 px-6 text-sm font-semibold text-white bg-[#0B1F3A] hover:bg-[#102A43] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                className="h-11 px-6 text-sm font-bold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
               >
-                {trackingLoading ? 'Searching...' : 'Track Package'}
+                {trackingLoading ? 'Searching...' : 'Track Shipment'}
               </button>
             </form>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-slate-500 font-medium mr-1">Demo parcels:</span>
-            {DEMO_TRACKING_SAMPLES.map((sample) => (
-              <button
-                key={sample.code}
-                type="button"
-                onClick={() => runTrackingLookup(sample.code)}
-                className={`px-3 py-1.5 rounded-md border text-left transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  trackingResult?.trackingNumber === sample.code
-                    ? 'bg-[#0B1F3A] text-white border-[#0B1F3A]'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'
-                }`}
-              >
-                <span className="font-mono font-medium">{sample.code}</span>
-                <span className="mx-1.5 opacity-50">·</span>
-                <span>{sample.label}</span>
-              </button>
-            ))}
           </div>
 
           {trackingError && (
@@ -512,12 +390,21 @@ export function HeroAndTracking({
                 <div className="lg:col-span-8 grid grid-cols-1 sm:grid-cols-3 gap-6">
                   <div>
                     <p className="text-xs text-slate-500">Tracking Number</p>
-                    <p className="text-lg font-mono font-semibold text-[#0B1F3A] tabular-nums mt-0.5">
-                      {trackingResult.trackingNumber}
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      {trackingResult.serviceName}
-                    </p>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <p className="text-lg font-mono font-semibold text-[#0B1F3A] tabular-nums">
+                        {trackingResult.trackingNumber}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyTracking(trackingResult.trackingNumber)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
+                        title="Copy tracking number"
+                      >
+                        {copiedTracking ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedTracking ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">{trackingResult.serviceName}</p>
                     <p className="text-xs font-mono text-slate-600 mt-0.5">
                       Route: {trackingResult.originFacilityCode} → {trackingResult.destinationFacilityCode}
                     </p>
@@ -547,7 +434,7 @@ export function HeroAndTracking({
                   </div>
 
                   <div>
-                    <p className="text-xs text-slate-500">Parcel & Delivery</p>
+                    <p className="text-xs text-slate-500">Route & Delivery</p>
                     <p className="text-sm font-semibold text-slate-900 mt-1">
                       {trackingResult.origin.city}, {trackingResult.origin.country} →{' '}
                       {trackingResult.destination.city}, {trackingResult.destination.country}
@@ -568,7 +455,7 @@ export function HeroAndTracking({
                   </div>
                 </div>
 
-                {/* Machine-readable QR & Barcode Graphic */}
+                {/* Barcode Graphic */}
                 <div className="lg:col-span-4 flex lg:justify-end">
                   <BarcodeGraphic
                     trackingNumber={trackingResult.trackingNumber}
@@ -594,13 +481,11 @@ export function HeroAndTracking({
                 </div>
               )}
 
-              {/* Latest Public Tracking Update + Record Summary */}
+              {/* Latest Public Tracking Update */}
               <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-600">
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-semibold text-[#0B1F3A]">
-                      {trackingResult.isDemoShipment ? 'Sample Tracking Record' : 'NINECARGO Tracked Parcel'}
-                    </span>
+                    <span className="font-semibold text-[#0B1F3A]">NINECARGO Tracked Shipment</span>
                     <span className="text-slate-300">·</span>
                     <span className="font-mono text-[#0B1F3A]">
                       {trackingResult.carrierIntegrationMode || 'NINECARGO Courier Network'}
@@ -608,7 +493,7 @@ export function HeroAndTracking({
                   </div>
                   {latestPublicEvent?.notes && (
                     <p className="text-slate-700">
-                      <span className="font-semibold text-[#0B1F3A]">Latest Note:</span> {latestPublicEvent.notes}
+                      <span className="font-semibold text-[#0B1F3A]">Latest Update:</span> {latestPublicEvent.notes}
                     </p>
                   )}
                 </div>
@@ -626,7 +511,7 @@ export function HeroAndTracking({
                   <div className="space-y-1">
                     <div className="font-semibold text-[#0B1F3A] flex items-center gap-1.5">
                       <MapPin className="w-4 h-4 text-[#1D4ED8]" />
-                      <span>Authorized Driver GPS Check-In ({trackingResult.driverGps.driverName})</span>
+                      <span>Driver Location Check-In ({trackingResult.driverGps.driverName})</span>
                     </div>
                     <p className="text-slate-600">{trackingResult.driverGps.privacyNotice}</p>
                   </div>
@@ -656,11 +541,6 @@ export function HeroAndTracking({
                     <div className="text-slate-500 font-mono">
                       Delivered at {new Date(trackingResult.proofOfDelivery.deliveredAt).toLocaleString()}
                     </div>
-                    {trackingResult.proofOfDelivery.photoStoragePath && (
-                      <div className="text-[11px] font-mono text-slate-600">
-                        POD Photo Stored: {trackingResult.proofOfDelivery.photoStoragePath}
-                      </div>
-                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-3 shrink-0">
                     {trackingResult.proofOfDelivery.photoPreviewUrl &&
@@ -691,30 +571,20 @@ export function HeroAndTracking({
                 </div>
               )}
 
-              {/* 15-Stage NINECARGO Tracking Lifecycle */}
+              {/* 15-Stage Tracking Progress */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                  <span>15-Stage NINECARGO Tracking Lifecycle</span>
-                  <div className="flex flex-wrap items-center gap-4 tabular-nums">
-                    <span className="inline-flex items-center gap-1.5 text-slate-700">
-                      <span className="w-2 h-2 rounded-xs bg-slate-300 inline-block" /> Completed
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#0B1F3A]">
-                      <span className="w-2 h-2 rounded-xs bg-[#EA580C] inline-block" /> Current Status
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 text-slate-400">
-                      <span className="w-2 h-2 rounded-xs border border-slate-300 inline-block" /> Upcoming
-                    </span>
-                    <span className="font-medium text-slate-700">
-                      Stage {currentStageIndex + 1} of {SHIPMENT_STATUSES.length}
-                    </span>
-                  </div>
+                  <span>15-Stage Courier Progress</span>
+                  <span className="font-medium text-slate-700 tabular-nums">
+                    Stage {currentStageIndex + 1} of {SHIPMENT_STATUSES.length}
+                  </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                   {SHIPMENT_STATUSES.map((stage, idx) => {
                     const isCurrent = idx === currentStageIndex;
-                    const completed = idx < currentStageIndex || (trackingResult.status === 'Delivered' && idx === currentStageIndex);
-                    const stateLabel = isCurrent ? 'Current' : completed ? 'Completed' : 'Upcoming';
+                    const completed =
+                      idx < currentStageIndex || (trackingResult.status === 'Delivered' && idx === currentStageIndex);
+                    const stateLabel = isCurrent ? 'Current' : completed ? 'Done' : 'Upcoming';
                     return (
                       <div
                         key={stage}
@@ -747,11 +617,11 @@ export function HeroAndTracking({
                 </div>
               </div>
 
-              {/* Newest-First Public Tracking Timeline */}
+              {/* Tracking History */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-display font-semibold text-[#0B1F3A]">
-                    Chronological Tracking Timeline
+                    Tracking History
                   </h3>
                   <span className="text-xs text-slate-500">Newest updates first</span>
                 </div>
@@ -762,7 +632,7 @@ export function HeroAndTracking({
                         <th className="py-2.5 px-4 font-semibold">Date & Time</th>
                         <th className="py-2.5 px-4 font-semibold">Status</th>
                         <th className="py-2.5 px-4 font-semibold">Location</th>
-                        <th className="py-2.5 px-4 font-semibold">Public Update Note</th>
+                        <th className="py-2.5 px-4 font-semibold">Update</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -796,14 +666,14 @@ export function HeroAndTracking({
           {!trackingResult && !trackingError && (
             <div className="bg-white border border-slate-200 rounded-lg p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <p className="text-sm text-slate-600">
-                Select any sample parcel above or enter a tracking reference to inspect barcode routing, facility scans, and 15-stage progress.
+                Enter a NINECARGO tracking number above to view shipment status, current hub location, and delivery updates.
               </p>
               <button
                 type="button"
-                onClick={() => runTrackingLookup('LBZ-USEU-731044')}
-                className="px-4 py-2 text-sm font-medium text-[#0B1F3A] bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={onStartShipAction}
+                className="px-4 py-2.5 text-sm font-semibold text-white bg-[#EA580C] hover:bg-[#C2410C] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Inspect Live Demo Parcel
+                Create New Shipment
               </button>
             </div>
           )}
@@ -816,13 +686,13 @@ export function HeroAndTracking({
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
             <div className="space-y-2 max-w-2xl">
               <p className="text-xs font-semibold uppercase tracking-wider text-[#1D4ED8]">
-                Physical Courier Infrastructure
+                Drop-Off & Sorting Locations
               </p>
               <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight text-[#0B1F3A]">
-                Collection Centres, Sorting Hubs & Delivery Depots
+                NINECARGO Hubs & Collection Centres
               </h2>
               <p className="text-sm text-slate-600">
-                Every parcel moves through coded facilities with timestamped barcode scans from drop-off to final-mile delivery.
+                Drop off parcels or route shipments through our international sorting hubs and local delivery depots.
               </p>
             </div>
 
@@ -831,16 +701,14 @@ export function HeroAndTracking({
                 'All',
                 'Collection Centre',
                 'Origin Sorting Hub',
-                'International Transit Hub',
                 'Customs Facility',
-                'Destination Sorting Hub',
                 'Local Delivery Depot',
               ].map((t) => (
                 <button
                   key={t}
                   type="button"
                   onClick={() => setFacilityFilter(t)}
-                  className={`px-2.5 py-1.5 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  className={`px-3 py-1.5 rounded font-medium cursor-pointer whitespace-nowrap shrink-0 ${
                     facilityFilter === t ? 'bg-white text-[#0B1F3A] shadow-xs' : 'text-slate-600'
                   }`}
                 >

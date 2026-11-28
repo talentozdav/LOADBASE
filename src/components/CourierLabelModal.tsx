@@ -104,9 +104,7 @@ export function CourierLabelModal({ shipment, invoice, onClose }: CourierLabelMo
 
             <div className="text-[11px] font-mono text-slate-500 text-center space-y-0.5">
               <div>SCAN PAYLOAD: {shipment.barcodePayload}</div>
-              <div>
-                {shipment.isDemoShipment ? 'DEMONSTRATION WAYBILL' : 'NINECARGO LIVE WAYBILL'} · NINECARGO COURIER NETWORK
-              </div>
+              <div>NINECARGO LIVE WAYBILL · NINECARGO COURIER NETWORK</div>
             </div>
           </div>
 

@@ -1030,7 +1030,7 @@ export async function ensureCustomerRecordForUser(user: PublicUserProfile): Prom
     .maybeSingle();
   if (existing) return;
 
-  await client.from('customers').insert({
+  const { error } = await client.from('customers').insert({
     id: user.id,
     email: user.email,
     full_name: user.fullName,
@@ -1050,6 +1050,9 @@ export async function ensureCustomerRecordForUser(user: PublicUserProfile): Prom
     active: true,
     account_status: 'active',
   });
+  if (error && !String(error.message || '').toLowerCase().includes('duplicate')) {
+    throw new Error(`Unable to ensure customer profile record: ${error.message}`);
+  }
 }
 
 export async function updateUserProfileRepo(
@@ -2506,6 +2509,7 @@ export async function getDriverAssignmentsRepo(
 export async function getAdminOverviewDataRepo(): Promise<{
   metrics: {
     totalShipments: number;
+    pendingCount: number;
     inTransitCount: number;
     deliveredCount: number;
     totalCustomers: number;
@@ -2596,10 +2600,22 @@ export async function getAdminOverviewDataRepo(): Promise<{
       }
     }
 
+    const PENDING_STAGES = new Set([
+      'Shipment booking',
+      'Order Created',
+      'Payment Confirmed',
+      'Collection scheduled',
+      'Pickup Scheduled',
+    ]);
+    const TERMINAL_NON_DELIVERED = new Set(['Cancelled', 'Shipment Lost', 'Return to Sender']);
+
     return {
       metrics: {
         totalShipments: shipments.length,
-        inTransitCount: shipments.filter((sh) => sh.status !== 'Delivered' && sh.status !== 'Cancelled').length,
+        pendingCount: shipments.filter((sh) => PENDING_STAGES.has(sh.status)).length,
+        inTransitCount: shipments.filter(
+          (sh) => sh.status !== 'Delivered' && !TERMINAL_NON_DELIVERED.has(sh.status) && !PENDING_STAGES.has(sh.status)
+        ).length,
         deliveredCount: shipments.filter((sh) => sh.status === 'Delivered').length,
         totalCustomers: users.filter((u) => u.role === 'customer').length,
         activeFacilities: facilities.filter((f) => f.active).length,
@@ -2641,10 +2657,22 @@ export async function getAdminOverviewDataRepo(): Promise<{
     }
   }
 
+  const PENDING_STAGES = new Set([
+    'Shipment booking',
+    'Order Created',
+    'Payment Confirmed',
+    'Collection scheduled',
+    'Pickup Scheduled',
+  ]);
+  const TERMINAL_NON_DELIVERED = new Set(['Cancelled', 'Shipment Lost', 'Return to Sender']);
+
   return {
     metrics: {
       totalShipments: s.shipments.length,
-      inTransitCount: s.shipments.filter((sh) => sh.status !== 'Delivered' && sh.status !== 'Cancelled').length,
+      pendingCount: s.shipments.filter((sh) => PENDING_STAGES.has(sh.status)).length,
+      inTransitCount: s.shipments.filter(
+        (sh) => sh.status !== 'Delivered' && !TERMINAL_NON_DELIVERED.has(sh.status) && !PENDING_STAGES.has(sh.status)
+      ).length,
       deliveredCount: s.shipments.filter((sh) => sh.status === 'Delivered').length,
       totalCustomers: s.users.filter((u) => u.role === 'customer').length,
       activeFacilities: s.facilities.filter((f) => f.active).length,

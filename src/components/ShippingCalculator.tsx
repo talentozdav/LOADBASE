@@ -111,18 +111,17 @@ export function ShippingCalculator({
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-2 max-w-2xl">
             <p className="text-xs font-semibold uppercase tracking-wider text-[#1D4ED8]">
-              Configurable Rate Engine
+              Shipping Quote Estimator
             </p>
             <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight text-[#0B1F3A]">
-              International Shipping & Freight Calculator
+              Get a Shipping Quote
             </h2>
             <p className="text-sm sm:text-base text-slate-600">
-              Compare air express, consolidated air freight, ocean LCL/FCL, and commercial cargo
-              rates with automated dimensional weight and customs brokerage calculation.
+              Enter your route, weight, and box dimensions to compare air express, standard parcel, and freight rates.
             </p>
           </div>
           <div className="text-xs text-slate-500">
-            Rate Mode: NINECARGO Proprietary Tariff Engine (Europe ↔ North America)
+            Europe ↔ United States & Canada · Transparent Pricing
           </div>
         </div>
 
