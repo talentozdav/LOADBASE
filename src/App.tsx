@@ -124,7 +124,16 @@ export default function App() {
 
   const handleStartShipAction = () => {
     if (user) {
-      setActiveView(STAFF_ROLES.has(user.role) ? 'admin' : 'customer');
+      if (user.role === 'super_admin' || user.role === 'operations_admin') {
+        setActiveView('admin');
+        navigateToPath('/admin');
+      } else if (STAFF_ROLES.has(user.role)) {
+        setActiveView('admin');
+        navigateToPath('/staff');
+      } else {
+        setActiveView('customer');
+        navigateToPath('/account');
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setAuthInitialMode('login');
@@ -135,7 +144,16 @@ export default function App() {
   const handleBookQuote = (quote: QuoteOption, form: CalculatorFormState) => {
     setPendingBooking({ quote, form });
     if (user) {
-      setActiveView(STAFF_ROLES.has(user.role) ? 'admin' : 'customer');
+      if (user.role === 'super_admin' || user.role === 'operations_admin') {
+        setActiveView('admin');
+        navigateToPath('/admin');
+      } else if (STAFF_ROLES.has(user.role)) {
+        setActiveView('admin');
+        navigateToPath('/staff');
+      } else {
+        setActiveView('customer');
+        navigateToPath('/account');
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setAuthInitialMode('register_individual');
