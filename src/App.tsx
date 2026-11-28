@@ -41,9 +41,19 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  const adminRoute = pathname === '/admin' || pathname.startsWith('/admin/');
-  const staffRoute = pathname === '/staff' || pathname.startsWith('/staff/');
-  const customerRoute = pathname === '/account' || pathname.startsWith('/account/');
+  const adminPaths = [
+    '/admin', '/admin/dashboard', '/admin/shipments', '/admin/tracking',
+    '/admin/customers', '/admin/staff', '/admin/operations', '/admin/warehouses',
+    '/admin/pickups', '/admin/reports', '/admin/settings',
+  ];
+  const staffPaths = ['/staff', '/staff/shipments', '/staff/tracking', '/staff/profile'];
+  const customerPaths = [
+    '/account', '/account/shipments', '/account/create-shipment',
+    '/account/pickups', '/account/profile', '/account/notifications',
+  ];
+  const adminRoute = adminPaths.includes(pathname);
+  const staffRoute = staffPaths.includes(pathname);
+  const customerRoute = customerPaths.includes(pathname) || /^\/account\/shipments\/[^/]+$/.test(pathname);
   const authRoute = ['/login', '/register', '/forgot-password', '/reset-password', '/verify-email'].includes(pathname);
   const knownPublicRoute = [
     '/', '/about', '/services', '/services/international-shipping',
