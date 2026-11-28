@@ -221,31 +221,31 @@ ALTER TABLE public.app_schema_versions ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Admin read contact inquiries" ON public.contact_inquiries;
 CREATE POLICY "Admin read contact inquiries" ON public.contact_inquiries
-  FOR SELECT USING (public.current_staff_role() IN ('super_admin', 'operations_admin', 'customer_support'));
+  FOR SELECT TO authenticated USING (private.current_staff_role() IN ('super_admin', 'operations_admin', 'customer_support'));
 
 DROP POLICY IF EXISTS "Admin read newsletter subscribers" ON public.newsletter_subscribers;
 CREATE POLICY "Admin read newsletter subscribers" ON public.newsletter_subscribers
-  FOR SELECT USING (public.current_staff_role() IN ('super_admin', 'operations_admin'));
+  FOR SELECT TO authenticated USING (private.current_staff_role() IN ('super_admin', 'operations_admin'));
 
 DROP POLICY IF EXISTS "Customers and assigned couriers manage pickups" ON public.pickups;
 CREATE POLICY "Customers and assigned couriers manage pickups" ON public.pickups
-  FOR SELECT USING (
+  FOR SELECT TO authenticated USING (
     auth.uid() = customer_id
-    OR public.current_staff_role() IN ('super_admin', 'operations_admin', 'warehouse_staff', 'customer_support')
-    OR (public.current_staff_role() = 'collection_courier' AND assigned_courier_id = auth.uid())
+    OR private.current_staff_role() IN ('super_admin', 'operations_admin', 'warehouse_staff', 'customer_support')
+    OR (private.current_staff_role() = 'collection_courier' AND assigned_courier_id = auth.uid())
   );
 
 DROP POLICY IF EXISTS "Ops manage cargo manifests" ON public.cargo_manifests;
 CREATE POLICY "Ops manage cargo manifests" ON public.cargo_manifests
-  FOR ALL USING (public.current_staff_role() IN ('super_admin', 'operations_admin', 'warehouse_staff'));
+  FOR ALL TO authenticated USING (private.current_staff_role() IN ('super_admin', 'operations_admin', 'warehouse_staff'));
 
 DROP POLICY IF EXISTS "Active staff read facility transfers" ON public.facility_transfers;
 CREATE POLICY "Active staff read facility transfers" ON public.facility_transfers
-  FOR SELECT USING (public.is_active_staff());
+  FOR SELECT TO authenticated USING (private.is_active_staff());
 
 DROP POLICY IF EXISTS "Operational staff insert facility transfers" ON public.facility_transfers;
 CREATE POLICY "Operational staff insert facility transfers" ON public.facility_transfers
-  FOR INSERT WITH CHECK (public.current_staff_role() IN ('super_admin', 'operations_admin', 'warehouse_staff'));
+  FOR INSERT TO authenticated WITH CHECK (private.current_staff_role() IN ('super_admin', 'operations_admin', 'warehouse_staff'));
 
 -- 4. Ensure private storage buckets exist
 INSERT INTO storage.buckets (id, name, public)
@@ -276,7 +276,7 @@ CREATE OR REPLACE FUNCTION public.acquire_super_admin_bootstrap(p_email TEXT)
 RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, auth
+SET search_path = pg_catalog, public, auth
 AS $$
 DECLARE
   v_clean_email TEXT := lower(trim(COALESCE(p_email, '')));
@@ -334,7 +334,7 @@ CREATE OR REPLACE FUNCTION public.release_super_admin_bootstrap(p_email TEXT)
 RETURNS VOID
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_clean_email TEXT := lower(trim(COALESCE(p_email, '')));
@@ -367,7 +367,7 @@ CREATE OR REPLACE FUNCTION public.verify_ninecargo_schema_readiness()
 RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, information_schema, pg_catalog
+SET search_path = pg_catalog, public, information_schema
 AS $$
 DECLARE
   v_required_tables TEXT[] := ARRAY[
