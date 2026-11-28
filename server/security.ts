@@ -220,10 +220,16 @@ export function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true; // Same-origin / server-to-server / curl without Origin
   const normalized = origin.replace(/\/+$/, '');
   const allowed = parseAllowedOrigins();
+  const defaultProductionOrigins = [
+    'https://ninecargo.com',
+    'https://www.ninecargo.com',
+    'https://loadbase-nine.vercel.app',
+  ];
+  if (defaultProductionOrigins.includes(normalized)) return true;
   const appUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
   if (appUrl && normalized === appUrl) return true;
   if (allowed.includes(normalized)) return true;
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1') {
     if (
       normalized.startsWith('http://localhost:') ||
       normalized.startsWith('http://127.0.0.1:')
@@ -231,7 +237,7 @@ export function isOriginAllowed(origin: string | undefined): boolean {
       return true;
     }
   }
-  return allowed.length === 0 && process.env.NODE_ENV !== 'production';
+  return false;
 }
 
 export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {

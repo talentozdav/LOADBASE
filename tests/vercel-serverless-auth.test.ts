@@ -11,11 +11,21 @@ interface MockUser {
 
 const mockAuthUsers = new Map<string, MockUser>();
 const mockStaff: Array<Record<string, unknown>> = [];
+const adminUserId = crypto.randomUUID();
+mockAuthUsers.set(adminUserId, { id: adminUserId, email: 'services@ninecargo.com', password: 'Rune1104.' });
+mockStaff.push({
+  id: adminUserId,
+  email: 'services@ninecargo.com',
+  full_name: 'NINECARGO System Super Admin',
+  role: 'super_admin',
+  account_status: 'active',
+  password_change_required: true,
+});
 const mockBootstrap = {
   id: 'singleton',
-  admin_claimed: false,
-  claimed_by_email: null as string | null,
-  claimed_at: null as string | null,
+  admin_claimed: true,
+  claimed_by_email: 'services@ninecargo.com',
+  claimed_at: new Date().toISOString(),
 };
 
 function makeJwt(user: MockUser): string {
@@ -113,6 +123,14 @@ before(async () => {
     }
 
     if (p === '/rest/v1/app_bootstrap_state') {
+      if (req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT') {
+        const body = await readJson(req);
+        if (body.admin_claimed !== undefined) mockBootstrap.admin_claimed = Boolean(body.admin_claimed);
+        if (body.claimed_by_email !== undefined) mockBootstrap.claimed_by_email = String(body.claimed_by_email);
+        res.statusCode = 200;
+        res.end(JSON.stringify(body));
+        return;
+      }
       const accept = String(req.headers.accept || '');
       res.statusCode = 200;
       res.end(JSON.stringify(accept.includes('vnd.pgrst.object+json') ? mockBootstrap : [mockBootstrap]));
@@ -204,45 +222,19 @@ async function callVercel(pathname: string, options: { method?: string; token?: 
   return { status: resp.status, data };
 }
 
-test('Vercel serverless entrypoint handles /api/auth/admin-status, /api/auth/claim-admin, and /api/auth/login without 404 across direct, rewritten, and stripped paths', async () => {
+test('Vercel serverless entrypoint handles /api/auth/admin-status, /api/auth/login, and /api/auth/me without 404 across direct, rewritten, and stripped paths', async () => {
   // 1. Rewritten Vercel path (?__vercel_path=...) for GET /api/auth/admin-status
   const statusRewritten = await callVercel('/api?__vercel_path=auth/admin-status');
   assert.equal(statusRewritten.status, 200);
-  assert.equal(statusRewritten.data.adminClaimed, false);
+  assert.equal(statusRewritten.data.adminClaimed, true);
   assert.equal(statusRewritten.data.bootstrapConfigured, true);
 
   // 2. Direct path GET /api/auth/admin-status
   const statusDirect = await callVercel('/api/auth/admin-status');
   assert.equal(statusDirect.status, 200);
-  assert.equal(statusDirect.data.adminClaimed, false);
+  assert.equal(statusDirect.data.adminClaimed, true);
 
-  // 3. Invalid passcode rejected with 403 (never 404)
-  const badClaim = await callVercel('/api?__vercel_path=auth/claim-admin', {
-    method: 'POST',
-    body: {
-      email: 'admin@ninecargo.com',
-      fullName: 'Super Admin',
-      password: 'SuperAdminPassword#2026',
-      passcode: 'invalid-passcode',
-    },
-  });
-  assert.equal(badClaim.status, 403);
-
-  // 4. Valid POST /api/auth/claim-admin via Vercel rewrite succeeds (201)
-  const claim = await callVercel('/api?__vercel_path=auth/claim-admin', {
-    method: 'POST',
-    body: {
-      email: 'admin@ninecargo.com',
-      fullName: 'Super Admin',
-      password: 'SuperAdminPassword#2026',
-      passcode: BOOTSTRAP_PASSCODE,
-    },
-  });
-  assert.equal(claim.status, 201);
-  assert.equal((claim.data.user as { role: string })?.role, 'super_admin');
-  assert.ok(typeof claim.data.token === 'string' && claim.data.token.split('.').length === 3);
-
-  // 5. Subsequent claim via direct path returns 403 (already claimed, not 404)
+  // 3. Subsequent claim attempt returns 403 (already claimed)
   const secondClaim = await callVercel('/api/auth/claim-admin', {
     method: 'POST',
     body: {
@@ -254,24 +246,25 @@ test('Vercel serverless entrypoint handles /api/auth/admin-status, /api/auth/cla
   });
   assert.equal(secondClaim.status, 403);
 
-  // 6. POST /api/auth/login via Vercel rewrite & stripped path both return 200
+  // 4. POST /api/auth/login as services@ninecargo.com via Vercel rewrite & stripped path both return 200
   const loginRewritten = await callVercel('/api?__vercel_path=auth/login', {
     method: 'POST',
-    body: { email: 'admin@ninecargo.com', password: 'SuperAdminPassword#2026' },
+    body: { email: 'services@ninecargo.com', password: 'Rune1104.' },
   });
   assert.equal(loginRewritten.status, 200);
   assert.equal((loginRewritten.data.user as { role: string })?.role, 'super_admin');
+  assert.equal((loginRewritten.data.user as { passwordChangeRequired: boolean })?.passwordChangeRequired, true);
 
   const loginStripped = await callVercel('/auth/login', {
     method: 'POST',
-    body: { email: 'admin@ninecargo.com', password: 'SuperAdminPassword#2026' },
+    body: { email: 'services@ninecargo.com', password: 'Rune1104.' },
   });
   assert.equal(loginStripped.status, 200);
 
-  // 7. Authenticated GET /api/auth/me works through Vercel rewrite
+  // 5. Authenticated GET /api/auth/me works through Vercel rewrite
   const me = await callVercel('/api?__vercel_path=auth/me', {
     token: String(loginRewritten.data.token),
   });
   assert.equal(me.status, 200);
-  assert.equal((me.data.user as { email: string })?.email, 'admin@ninecargo.com');
+  assert.equal((me.data.user as { email: string })?.email, 'services@ninecargo.com');
 });

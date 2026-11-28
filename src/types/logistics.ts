@@ -530,6 +530,7 @@ export interface PublicUserProfile {
   assignedFacilityCode?: string;
   negotiatedDiscountPct: number;
   emailVerified?: boolean;
+  passwordChangeRequired?: boolean;
   notificationPrefs: {
     email: boolean;
     sms: boolean;

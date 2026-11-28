@@ -46,7 +46,7 @@ function sanitizePgInet(rawIp: string | undefined): string | null {
   return net.isIP(normalized) > 0 ? normalized : null;
 }
 
-function mapCustomerRowToProfile(row: Record<string, unknown>): PublicUserProfile {
+function mapCustomerRowToProfile(row: Record<string, unknown>): PublicUserProfile & { passwordChangeRequired?: boolean } {
   return {
     id: String(row.id),
     email: String(row.email).toLowerCase(),
@@ -58,6 +58,7 @@ function mapCustomerRowToProfile(row: Record<string, unknown>): PublicUserProfil
     country: row.country ? String(row.country).trim() : 'DE',
     negotiatedDiscountPct: Number(row.negotiated_discount_pct ?? 0),
     emailVerified: Boolean(row.email_verified),
+    passwordChangeRequired: Boolean(row.password_change_required),
     notificationPrefs: (row.notification_prefs as PublicUserProfile['notificationPrefs']) || {
       email: true,
       sms: false,
@@ -74,7 +75,7 @@ function mapCustomerRowToProfile(row: Record<string, unknown>): PublicUserProfil
   };
 }
 
-function mapStaffRowToProfile(row: Record<string, unknown>): PublicUserProfile & { active: boolean } {
+function mapStaffRowToProfile(row: Record<string, unknown>): PublicUserProfile & { active: boolean; passwordChangeRequired?: boolean } {
   return {
     id: String(row.id),
     email: String(row.email).toLowerCase(),
@@ -89,6 +90,7 @@ function mapStaffRowToProfile(row: Record<string, unknown>): PublicUserProfile &
     emailVerified: true,
     notificationPrefs: { email: true, sms: false, inApp: true },
     active: row.active !== false,
+    passwordChangeRequired: Boolean(row.password_change_required),
     createdAt: String(row.created_at || new Date().toISOString()),
   };
 }
@@ -225,6 +227,92 @@ function mapTransferRow(row: Record<string, unknown>): FacilityTransferRecord {
     notes: String(row.notes || ''),
     timestamp: String(row.occurred_at),
   };
+}
+
+export async function ensureServicesSuperAdminUser(): Promise<void> {
+  const email = 'services@ninecargo.com';
+  const temporaryPassword = 'Rune1104.';
+  const client = getSupabaseAdminClient();
+  const nowIso = new Date().toISOString();
+
+  if (client) {
+    try {
+      const { data: existingStaff } = await client
+        .from('staff')
+        .select('*')
+        .eq('email', email)
+        .maybeSingle();
+
+      if (existingStaff) {
+        if (existingStaff.role !== 'super_admin' || existingStaff.active === false || existingStaff.account_status !== 'active') {
+          await client.from('staff').update({
+            role: 'super_admin',
+            active: true,
+            account_status: 'active',
+          }).eq('email', email);
+        }
+        return;
+      }
+
+      const { data: createdAuth, error: authErr } = await client.auth.admin.createUser({
+        email,
+        password: temporaryPassword,
+        email_confirm: true,
+        user_metadata: {
+          full_name: 'NINECARGO System Super Admin',
+          role: 'super_admin',
+          password_change_required: true,
+        },
+      });
+
+      let userId = createdAuth?.user?.id;
+      if (authErr && (authErr.message.toLowerCase().includes('already') || authErr.message.toLowerCase().includes('exists'))) {
+        const { data: listData } = await client.auth.admin.listUsers();
+        const found = listData?.users?.find((u) => u.email?.toLowerCase() === email);
+        if (found) userId = found.id;
+      }
+
+      if (userId) {
+        await client.from('staff').upsert({
+          id: userId,
+          email,
+          full_name: 'NINECARGO System Super Admin',
+          role: 'super_admin',
+          assigned_facility_code: 'AMS-IDC-01',
+          active: true,
+          account_status: 'active',
+          password_change_required: true,
+          country: 'NL',
+          created_at: nowIso,
+          updated_at: nowIso,
+        }, { onConflict: 'email' });
+      }
+    } catch (err) {
+      console.error('[BOOTSTRAP] Failed to ensure services@ninecargo.com super admin:', err);
+    }
+  } else {
+    const s = store.getState();
+    const existing = s.users.find((u) => u.email === email);
+    if (!existing) {
+      s.users.push({
+        id: crypto.randomUUID(),
+        email,
+        passwordHash: hashPassword(temporaryPassword),
+        fullName: 'NINECARGO System Super Admin',
+        role: 'super_admin',
+        accountType: 'business',
+        companyName: 'NINECARGO Courier HQ',
+        country: 'NL',
+        assignedFacilityCode: 'AMS-IDC-01',
+        negotiatedDiscountPct: 0,
+        emailVerified: true,
+        passwordChangeRequired: true,
+        notificationPrefs: { email: true, sms: false, inApp: true },
+        createdAt: nowIso,
+      });
+      store.save();
+    }
+  }
 }
 
 // ============================================================================
